@@ -7,6 +7,7 @@ While no heat can reach a room (its zone isn't calling and the heat source is of
 a command that would raise a TRV's setpoint (open its valve) is held back; lowering
 one is always sent.
 """
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
 from typing import Any
@@ -24,7 +25,7 @@ from .const import (
     TRV_PROPORTIONAL_BOOST_FACTOR,
     TRV_SMALL_DEFICIT_BOOST,
 )
-from .units import climate_attr_celsius, from_celsius, system_unit, to_celsius
+from .units import climate_attr_celsius, from_celsius, interval_to_celsius, system_unit, to_celsius
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,6 +33,23 @@ _LOGGER = logging.getLogger(__name__)
 RESEND_INTERVAL = timedelta(minutes=30)
 # Setpoints closer than this (in the TRV's unit) are the same
 SETPOINT_TOLERANCE = 0.05
+# Some TRVs round setpoints without saying so (no target_temp_step), so they never report
+# the one sent. After this many sends that leave the TRV at the same nearby setpoint,
+# that's taken as its answer, until RESEND_INTERVAL has passed.
+ROUNDING_SENDS = 3
+# Only a setpoint this close (°C) can be rounding; one further off is sent again each time
+ROUNDING_LIMIT = 1.0
+# The wanted setpoint drifts a little as offsets are learned: within this (°C) it's the same
+ROUNDING_DRIFT = 0.25
+
+
+@dataclass
+class _Sent:
+    """Sends of (nearly) one setpoint that the TRV hasn't reported back."""
+
+    command: float
+    count: int = 0
+    reported: float | None = None   # what the TRV has shown since
 
 
 class TRVController:
@@ -84,6 +102,7 @@ class TRVController:
 
         # trv_id -> when a setpoint was last sent (not saved: sent again after a restart)
         self._last_sent: dict[str, datetime] = {}
+        self._unconfirmed: dict[str, _Sent] = {}
         # TRVs whose raise is being held back because no heat can reach them
         self.held: set[str] = set()
 
@@ -398,7 +417,7 @@ class TRVController:
                 {"entity_id": trv_id, "temperature": command},
                 blocking=True,
             )
-            self._last_sent[trv_id] = dt_util.utcnow()
+            self._record_sent(trv_id, command)
 
             _LOGGER.info(
                 "Set TRV %s: target=%.1f°C, setpoint=%.1f°C "
@@ -434,15 +453,44 @@ class TRVController:
         except Exception as err:
             _LOGGER.error("Error setting TRV %s temperature: %s", trv_id, err)
             return False
-        self._last_sent[trv_id] = dt_util.utcnow()
+        self._record_sent(trv_id, command)
         return True
 
     def _unchanged(self, trv_id: str, reported: float | None, command: float) -> bool:
-        """The TRV already has this setpoint, and it was sent recently enough."""
-        if reported is None or abs(command - reported) > SETPOINT_TOLERANCE:
+        """The TRV already has this setpoint (or its rounding of it), sent recently enough."""
+        if reported is None:
+            return False
+        if abs(command - reported) <= SETPOINT_TOLERANCE:
+            self._unconfirmed.pop(trv_id, None)
+        elif not self._is_rounding(trv_id, reported, command):
             return False
         last_sent = self._last_sent.get(trv_id)
         return last_sent is not None and dt_util.utcnow() - last_sent < RESEND_INTERVAL
+
+    def _is_rounding(self, trv_id: str, reported: float, command: float) -> bool:
+        """The TRV keeps answering this setpoint with the same one nearby."""
+        sent = self._unconfirmed.get(trv_id)
+        if sent is None:
+            return False
+        if sent.reported != reported:
+            # First answer, or it has changed since (e.g. by hand): start counting again
+            sent.count = 1 if sent.reported is None else 0
+            sent.reported = reported
+        return (
+            sent.count >= ROUNDING_SENDS
+            and self._celsius_apart(command, reported) < ROUNDING_LIMIT
+            and self._celsius_apart(command, sent.command) < ROUNDING_DRIFT
+        )
+
+    def _record_sent(self, trv_id: str, command: float) -> None:
+        self._last_sent[trv_id] = dt_util.utcnow()
+        sent = self._unconfirmed.get(trv_id)
+        if sent is None or self._celsius_apart(command, sent.command) >= ROUNDING_DRIFT:
+            sent = self._unconfirmed[trv_id] = _Sent(command)
+        sent.count += 1
+
+    def _celsius_apart(self, first: float, second: float) -> float:
+        return interval_to_celsius(abs(first - second), system_unit(self.hass))
 
     def _apply_trv_limits(self, trv_id: str, trv_state: Any, setpoint: float) -> float:
         """Convert a °C setpoint to the TRV's unit, round to its step and clamp to its range.

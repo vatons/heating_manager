@@ -52,7 +52,7 @@ The system intelligently adjusts the boost based on how far the room is from tar
 
 To spare TRV batteries and the Zigbee network, a TRV is only sent a setpoint when it changes something:
 
-- **Unchanged setpoints aren't sent again.** If a TRV already reports the setpoint Heating Manager wants, nothing is sent. It's sent again every 30 minutes anyway, in case a command was lost, and a TRV changed by hand is put back at the next update. After a restart each TRV gets its setpoint once.
+- **Unchanged setpoints aren't sent again.** If a TRV already reports the setpoint Heating Manager wants, nothing is sent. It's sent again every 30 minutes anyway, in case a command was lost, and a TRV changed by hand is put back at the next update. After a restart each TRV gets its setpoint once. A TRV that rounds setpoints without telling Home Assistant its step size never reports quite what was sent; after three tries its rounded setpoint (within 1 °C) is accepted, until the 30 minutes are up.
 - **No opening a valve while no heat can arrive.** While a zone isn't calling for heat and its heat source is off (e.g. a cold room outvoted in `zone_average` mode), a setpoint that would raise a TRV, or switch it on, is held back: the TRV keeps what it has. It goes out in the same update the zone starts calling or heat starts flowing. The TRV shows `held: true` in the room entity's `trv_control.trvs` attributes meanwhile.
 - **Lowering is always sent**, so heat Heating Manager doesn't know about (a boiler shared with another zone, without a heat source set) can't overheat a room through a TRV left high.
 - **While the zone is calling, setpoints are sent even if the heat source still reads off**, so a boiler automation that waits for TRVs to ask for heat still works.

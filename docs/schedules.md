@@ -22,7 +22,20 @@ Each zone has a weekday schedule (Monday to Friday) and a weekend schedule (Satu
 - New zones start with 19 °C from 06:30 and the temperature outside schedule from 22:00.
 - Times are picked with the time picker; in YAML, write them as `"07:30"` (quoted or not).
 
-**Different days.** A day can have its own schedule, e.g. a day working from home or a Sunday lie-in: open **Different days** in the zone's form (collapsed until used) and add changes to that day. A day with changes uses them instead of its weekday or weekend schedule; an empty day uses its usual one. Carry-over works the same way: the day before's last change lasts until the day's own first change, and its last change lasts into the next day. For no heating on a day, give it one change at 00:00 at the temperature outside schedule. Set these in the form: the YAML import currently brings in only `weekday:` and `weekend:`.
+**Different days.** A day can have its own schedule, e.g. a day working from home or a Sunday lie-in: open **Different days** in the zone's form (collapsed until used) and add changes to that day. A day with changes uses them instead of its weekday or weekend schedule; an empty day uses its usual one. Carry-over works the same way: the day before's last change lasts until the day's own first change, and its last change lasts into the next day. For no heating on a day, give it one change at 00:00 at the temperature outside schedule. In YAML to import, add `monday:` … `sunday:` lists of changes next to `weekday:` and `weekend:`:
+
+```yaml
+schedule:
+  weekday:
+    - {start: "06:00", temperature: 19.5}
+    - {start: "21:00", temperature: 17.5}
+  weekend:
+    - {start: "08:30", temperature: 20}
+    - {start: "23:00", temperature: 16}
+  wednesday:                # home all day
+    - {start: "07:00", temperature: 19.5}
+    - {start: "21:00", temperature: 17.5}
+```
 
 ## Room temperature offsets
 
@@ -60,7 +73,7 @@ When the zone schedule sets a target temperature of 19.5°C:
   - **Boost active + new temp above schedule**: keeps boost running but updates its target temperature
   - **Boost active + new temp below schedule**: clears boost and sets a manual room override at the lower temperature
   - **Boost active + new temp equals schedule**: clears both boost and manual override (reverts to schedule)
-- Persists until the schedule moves to a different temperature period, then automatically clears
+- Persists until the schedule moves to a different temperature period, then automatically clears (also while away mode is on, so it doesn't come back when you do)
 - Switching preset back to `schedule` also clears the override
 
 **Manual zone override** (dragging the temperature slider on a zone climate entity):

@@ -229,11 +229,6 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             current_time = dt_util.now()
             self.outdoor_temperature = self._read_outdoor_temperature()
             _state_changed = False  # Track whether any override was auto-expired
-            # Collect expired overrides to delete after iterating — avoids mutating
-            # manual_room_temp / manual_zone_temp while inside an async loop where
-            # an await point between check and delete could cause a race.
-            _expired_room_overrides: list[tuple[str, str]] = []  # (zone_id, room_id)
-            _expired_zone_overrides: list[str] = []  # zone_id
 
             result = {}
 
@@ -261,6 +256,9 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                     )
                     result[zone_id] = zone_data
                     continue
+
+                if self._expire_overrides(zone_id, zone_config, current_time):
+                    _state_changed = True
 
                 trv_commands: list[dict[str, Any]] = []
                 for room_id, room_config in rooms.items():
@@ -299,39 +297,18 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                             room_id,
                             target_temp,
                         )
-                    elif zone_id in self.manual_room_temp and room_id in self.manual_room_temp[zone_id]:
-                        room_manual_info = self.manual_room_temp[zone_id][room_id]
-                        scheduled_temp = self.schedule_manager.get_scheduled_temperature(
-                            zone_config, current_time
+                    elif room_id in self.manual_room_temp.get(zone_id, {}):
+                        target_temp = self.manual_room_temp[zone_id][room_id]["temperature"]
+                        _LOGGER.debug(
+                            "Zone %s / Room %s: Using room manual temp: %.1f°C",
+                            zone_id,
+                            room_id,
+                            target_temp,
                         )
-                        if scheduled_temp != room_manual_info.get("last_scheduled_temp"):
-                            _expired_room_overrides.append((zone_id, room_id))
-                            target_temp = self._room_default_temperature(
-                                zone_id, room_id, zone_config, room_config, current_time,
-                                _expired_zone_overrides,
-                            )
-                            _state_changed = True
-                            _LOGGER.debug(
-                                "Zone %s / Room %s: Schedule changed, cleared room manual override, using %.1f°C",
-                                zone_id,
-                                room_id,
-                                target_temp,
-                            )
-                        else:
-                            target_temp = room_manual_info["temperature"]
-                            _LOGGER.debug(
-                                "Zone %s / Room %s: Using room manual temp: %.1f°C",
-                                zone_id,
-                                room_id,
-                                target_temp,
-                            )
                     else:
                         target_temp = self._room_default_temperature(
-                            zone_id, room_id, zone_config, room_config, current_time,
-                            _expired_zone_overrides,
+                            zone_id, room_id, zone_config, room_config, current_time
                         )
-                        if zone_id in _expired_zone_overrides:
-                            _state_changed = True
 
                     # Safety check: ensure target_temp is never None
                     if target_temp is None:
@@ -395,10 +372,8 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                         "temperature_last_seen": temp_metadata["last_seen"],
                         "trv_offset_info": {},  # filled in once TRV setpoints are sent
                         "heating_analytics": None,  # filled in once the zone's demand is known
-                        # An override that ended this update is already shown as ended
                         "manual_room_override": self._override_info(
-                            None if (zone_id, room_id) in _expired_room_overrides
-                            else self.manual_room_temp.get(zone_id, {}).get(room_id)
+                            self.manual_room_temp.get(zone_id, {}).get(room_id)
                         ),
                     }
 
@@ -423,9 +398,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 zone_data["heating_demand_mode"] = zone_demand_mode
                 self._update_heat_flow(zone_id, zone_config, zone_data, current_time)
                 await self._send_trv_setpoints(zone_id, zone_data, trv_commands)
-                zone_data["manual_zone_override"] = self._override_info(
-                    None if zone_id in _expired_zone_overrides else self.manual_zone_temp.get(zone_id)
-                )
+                zone_data["manual_zone_override"] = self._override_info(self.manual_zone_temp.get(zone_id))
                 # When each override's temperature ends: the next schedule change, or
                 # for a skip the change after the one skipped to
                 upcoming = self.schedule_manager.upcoming_changes(zone_config, current_time, 2)
@@ -452,15 +425,6 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 await self._run_watchdog(zone_id, zone_config, zone_data)
 
                 result[zone_id] = zone_data
-
-            # Apply deferred override deletions collected during the room loop
-            for zone_id, room_id in _expired_room_overrides:
-                if zone_id in self.manual_room_temp:
-                    self.manual_room_temp[zone_id].pop(room_id, None)
-                    if not self.manual_room_temp[zone_id]:
-                        del self.manual_room_temp[zone_id]
-            for zone_id in _expired_zone_overrides:
-                self.manual_zone_temp.pop(zone_id, None)
 
             self._record_analytics(result, current_time)
             if self.heating_analytics is not None and self.heating_analytics.log_version != self._log_saved_version:
@@ -494,6 +458,29 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             _LOGGER.exception("Error updating heating manager data: %s", err)
             raise UpdateFailed(f"Error updating data: {err}")
 
+    @callback
+    def _expire_overrides(self, zone_id: str, zone_config: dict, current_time: datetime) -> bool:
+        """End the zone's and its rooms' overrides once the scheduled temperature has changed.
+
+        Checked at every update, also while away mode or a boost hides them: otherwise one
+        set before going away would come back days later. Returns whether any ended.
+        """
+        scheduled = self.schedule_manager.get_scheduled_temperature(zone_config, current_time)
+        expired = False
+        zone_override = self.manual_zone_temp.get(zone_id)
+        if zone_override is not None and zone_override.get("last_scheduled_temp") != scheduled:
+            del self.manual_zone_temp[zone_id]
+            expired = True
+            _LOGGER.debug("Zone %s: Schedule changed, cleared zone manual override", zone_id)
+        rooms = self.manual_room_temp.get(zone_id, {})
+        for room_id in [r for r, override in rooms.items() if override.get("last_scheduled_temp") != scheduled]:
+            del rooms[room_id]
+            expired = True
+            _LOGGER.debug("Zone %s / Room %s: Schedule changed, cleared room manual override", zone_id, room_id)
+        if not rooms:
+            self.manual_room_temp.pop(zone_id, None)
+        return expired
+
     def _apply_room_offset(
         self, zone_id: str, room_id: str, room_config: dict, temperature: float
     ) -> float:
@@ -523,12 +510,10 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         zone_config: dict,
         room_config: dict,
         current_time: datetime,
-        expired_zone_overrides: list[str] | None = None,
     ) -> float:
         """Target a room inherits: the zone override (if still valid) or the schedule, plus offset.
 
-        A zone override whose schedule period has ended is not used; its
-        zone_id is appended to expired_zone_overrides when that list is given.
+        A zone override whose schedule period has ended is not used.
         """
         scheduled_temp = self.schedule_manager.get_scheduled_temperature(
             zone_config, current_time
@@ -540,11 +525,6 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 base = manual_info["temperature"]
                 _LOGGER.debug(
                     "Zone %s / Room %s: Using zone manual temp: %.1f°C", zone_id, room_id, base
-                )
-            elif expired_zone_overrides is not None and zone_id not in expired_zone_overrides:
-                expired_zone_overrides.append(zone_id)
-                _LOGGER.debug(
-                    "Zone %s: Schedule changed, cleared zone manual override", zone_id
                 )
         return self._apply_room_offset(zone_id, room_id, room_config, base)
 

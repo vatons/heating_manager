@@ -30,7 +30,7 @@ If you used an earlier version configured with `heating_manager:` in `configurat
 
 If the automatic import didn't happen (for example, you removed the YAML before upgrading, or the integration was set up with no zones), use **Configure → Import from YAML file** instead. Enter the file's path relative to your config folder (e.g. `heating_manager.yaml`) and choose whether to also import settings. You'll see the zones, rooms and settings found before anything changes. Zones in the file are added, or replace a zone with the same ID (its rooms are replaced too; rooms with the same ID or name keep their entities); other zones are kept. Schedules in the file can use periods with an end (as before 3.7) or changes without one; periods are converted as described under [Schedules](schedules.md#upgrading-from-periods), and any that overlap are listed as warnings (where they do, the earlier one is used, as before). This works any time, not just when upgrading.
 
-After the automatic import, Home Assistant shows a repair notice: remove the `heating_manager:` entry from `configuration.yaml`, then delete `heating_manager.yaml`, and restart. Do both: if the entry is still there but the file is gone, Heating Manager won't start. From then on, make changes on the integration page; edits to the YAML are ignored.
+After the automatic import, Home Assistant shows a repair notice: remove the `heating_manager:` entry from `configuration.yaml`, delete `heating_manager.yaml` and restart. From then on, make changes on the integration page; edits to the YAML are ignored.
 
 ## Upgrading
 

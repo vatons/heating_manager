@@ -145,10 +145,31 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     return True
 
 
+@callback
+def _async_create_yaml_issue(hass: HomeAssistant, config_file: str) -> None:
+    """Ask for the imported YAML to be removed."""
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        "yaml_imported",
+        is_fixable=False,
+        is_persistent=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="yaml_imported",
+        translation_placeholders={"config_file": config_file},
+    )
+
+
 async def _async_import_yaml(hass: HomeAssistant, conf: dict) -> bool:
     config_file = conf[CONF_CONFIG_FILE]
     if not os.path.isabs(config_file):
         config_file = hass.config.path(config_file)
+
+    if hass.config_entries.async_entries(DOMAIN):
+        # Already imported: the UI is the source of truth now. The file isn't read, so
+        # it can be deleted before the entry in configuration.yaml.
+        _async_create_yaml_issue(hass, config_file)
+        return True
 
     def load_config():
         with open(config_file, "r") as f:
@@ -167,21 +188,7 @@ async def _async_import_yaml(hass: HomeAssistant, conf: dict) -> bool:
         _LOGGER.error("Heating manager config file %s is empty or not a mapping", config_file)
         return False
 
-    ir.async_create_issue(
-        hass,
-        DOMAIN,
-        "yaml_imported",
-        is_fixable=False,
-        is_persistent=False,
-        severity=ir.IssueSeverity.WARNING,
-        translation_key="yaml_imported",
-        translation_placeholders={"config_file": config_file},
-    )
-
-    if hass.config_entries.async_entries(DOMAIN):
-        # Already imported: the UI is the source of truth now
-        return True
-
+    _async_create_yaml_issue(hass, config_file)
     hass.async_create_task(
         hass.config_entries.flow.async_init(
             DOMAIN,

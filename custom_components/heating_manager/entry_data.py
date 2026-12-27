@@ -434,7 +434,7 @@ def zone_subentry(
     data: dict[str, Any] = {
         CONF_ZONE_ID: zone_id,
         "name": zone.get("name", zone_id),
-        CONF_SCHEDULE: {CONF_WEEKDAY: weekday, CONF_WEEKEND: weekend},
+        CONF_SCHEDULE: schedule,        # with any days that have their own
         CONF_WEEKEND_SAME: weekday == weekend,
         CONF_ROOMS: list(rooms or []),
     }

@@ -756,6 +756,38 @@ async def test_yaml_ignored_once_imported(hass, env, tmp_path):
     assert ir.async_get(hass).async_get_issue(DOMAIN, "yaml_imported") is not None
 
 
+@pytest.mark.parametrize("content", [None, "zones: [unclosed"])
+async def test_yaml_file_deleted_or_broken_after_import(hass, env, tmp_path, content):
+    """The imported file isn't needed any more, so it can't stop the integration."""
+    existing = entry_from_options(base_options())
+    existing.add_to_hass(hass)
+    path = tmp_path / "heating_manager.yaml"
+    if content is not None:
+        path.write_text(content)
+    assert await async_setup_component(hass, DOMAIN, {DOMAIN: {"config_file": str(path)}})
+    await hass.async_block_till_done()
+    assert existing.state is config_entries.ConfigEntryState.LOADED
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "yaml_imported") is not None
+
+
+async def test_yaml_import_keeps_days_with_their_own_schedule(hass, env, tmp_path):
+    text = """
+zones:
+  downstairs:
+    schedule:
+      weekday: [{start: "06:00", temperature: 19.5}, {start: "21:00", temperature: 17}]
+      weekend: [{start: "08:30", temperature: 20}]
+      wednesday: [{start: "07:00", temperature: 21}]
+    rooms:
+      lounge: {trvs: [climate.lounge_trv], sensors: [sensor.lounge]}
+"""
+    ok, _ = await setup_yaml(hass, tmp_path, text=text)
+    assert ok
+    schedule = zones(hass.config_entries.async_entries(DOMAIN)[0])["downstairs"].data["schedule"]
+    assert set(schedule) == {"weekday", "weekend", "wednesday"}
+    assert schedule["wednesday"] == [{"start": "07:00", "temperature": 21.0}]
+
+
 async def test_import_flow_aborts_when_configured(hass, entry):
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": config_entries.SOURCE_IMPORT}, data=base_options()

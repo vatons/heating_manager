@@ -223,3 +223,69 @@ async def test_held_shown_in_the_room_attributes(hass, house):
     entity.hass = hass
     [entry] = entity.extra_state_attributes["trv_control"]["trvs"]
     assert entry["held"] is True
+
+
+# ---------------------------------------------------------------------------
+# TRVs that round setpoints without saying so (no target_temp_step)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def rounding(monkeypatch):
+    """Make every FakeTRV keep whole degrees, whatever it's sent."""
+    original = FakeTRV.async_set_temperature
+
+    async def set_temperature(self, **kwargs):
+        await original(self, **kwargs)
+        self._attr_target_temperature = float(round(kwargs["temperature"]))
+        self.async_write_ha_state()
+
+    monkeypatch.setattr(FakeTRV, "async_set_temperature", set_temperature)
+
+
+async def rounding_room(house):
+    """A lounge just below target: wants 20.8 °C (offset 0.3), its TRV answers 21."""
+    coordinator, trvs, set_room, tick = await house({"lounge": 19.6}, mode="any_room", trv_step=None)
+    lounge = trv(trvs, "lounge")
+    lounge.set_internal_temperature(19.9)
+    for _ in range(40):          # the offset settles
+        await tick()
+    return lounge, tick
+
+
+async def test_rounding_trv_isnt_sent_its_setpoint_every_update(house, rounding):
+    lounge, tick = await rounding_room(house)
+    before = len(lounge.set_temperature_calls)
+    assert before <= 10, f"{before} commands in 40 minutes"
+    for _ in range(60):
+        await tick()
+    assert lounge.target_temperature == 21.0
+    # Only the ones every RESEND_INTERVAL
+    assert 1 <= len(lounge.set_temperature_calls) - before <= 3
+
+
+async def test_rounding_trv_changed_by_hand_is_put_back(house, rounding):
+    lounge, tick = await rounding_room(house)
+    lounge._attr_target_temperature = 20.0       # near enough to look like rounding
+    lounge.async_write_ha_state()
+    await tick()
+    assert lounge.target_temperature == 21.0
+
+
+async def test_rounding_trv_still_gets_a_new_setpoint(hass, house, rounding):
+    lounge, tick = await rounding_room(house)
+    set_temp(hass, "sensor.lounge", 15.0)
+    for _ in range(12):          # a drop that fast is first taken for a bad reading
+        await tick()
+    assert lounge.target_temperature >= 25.0
+
+
+async def test_far_off_setpoint_isnt_taken_for_rounding(house, monkeypatch):
+    """A TRV that ignores commands keeps getting them."""
+    async def ignore(self, **kwargs):
+        self.set_temperature_calls.append(kwargs["temperature"])
+
+    monkeypatch.setattr(FakeTRV, "async_set_temperature", ignore)
+    _, trvs, _, tick = await house({"lounge": 17.0}, mode="any_room")
+    for _ in range(9):
+        await tick()
+    assert len(trv(trvs, "lounge").set_temperature_calls) == 10
