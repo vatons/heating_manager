@@ -146,6 +146,7 @@ async def test_invalid_zone_and_room_configs_are_skipped(hass, add_trvs, make_co
 async def test_unavailable_room_temperature(hass, basic):
     coordinator, trv = basic
     hass.states.async_set(SENSOR, "unavailable")
+    trv.set_available(False)                 # its TRV can't stand in either
     await refresh(coordinator)
     assert room_data(coordinator)["temperature"] is None
     assert room_data(coordinator)["needs_heating"] is False

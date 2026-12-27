@@ -60,7 +60,7 @@ from .const import (
     SERVICE_SET_MODE,
 )
 from .climate import async_link_room_devices
-from .coordinator import HeatingManagerCoordinator
+from .coordinator import MISSING_ENTITIES_ISSUE, SENSOR_PROBLEMS_ISSUE, HeatingManagerCoordinator
 from .schedule_manager import is_legacy_schedule
 from .entry_data import (
     CONF_ROOM_ID,
@@ -382,5 +382,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: HeatingManagerConfigEnt
         coordinator = entry.runtime_data
         await coordinator.async_shutdown()
         await coordinator.async_save_state()
-        ir.async_delete_issue(hass, DOMAIN, "missing_entities")
+        ir.async_delete_issue(hass, DOMAIN, MISSING_ENTITIES_ISSUE)
+        ir.async_delete_issue(hass, DOMAIN, SENSOR_PROBLEMS_ISSUE)
     return unloaded

@@ -314,7 +314,9 @@ class TemperatureManager:
 
         prefer_trv (rooms with no sensors configured) uses the TRVs regardless of
         fallback_mode. "trv" and "last_known" fall back to the zone average if
-        they have no data.
+        they have no data. With no zone average either (e.g. the zone's only sensor
+        has died) the room's TRVs are used whatever the mode: without a temperature
+        it could never call for heat.
         """
         if prefer_trv or self.fallback_mode == FALLBACK_MODE_TRV:
             trv_temp = self._trv_temperature(room_config)
@@ -346,6 +348,9 @@ class TemperatureManager:
                 return latest[1], metadata
 
         zone_temp = await self.get_zone_average_temperature(zone_id, all_zones)
+        if zone_temp is None and (trv_temp := self._trv_temperature(room_config)) is not None:
+            metadata["source"] = "trv"
+            return trv_temp, metadata
         metadata["source"] = "zone_average"
         return zone_temp, metadata
 

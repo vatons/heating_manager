@@ -325,6 +325,10 @@
     "missing_entities": {
       "title": "Heating Manager can't find some entities",
       "description": "These entities are used by Heating Manager but are missing or disabled, so the rooms they belong to aren't fully controlled:\n\n{entities}\n\nIf you renamed or replaced a device, update its room in the zone's form (the zone's ⚙ in Settings → Devices & services → Heating Manager). If the device is offline or its integration failed to load, this notice clears by itself once it's back."
+    },
+    "sensor_problems": {
+      "title": "Heating Manager has rooms without a working temperature sensor",
+      "description": "These rooms may be too cold or too warm:\n\n{rooms}\n\nCheck each room's sensor (battery, signal, integration). This notice clears by itself once it's working again."
     }
   },
   "entity": {
