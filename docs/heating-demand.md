@@ -105,12 +105,12 @@ New installations start with 5 minutes each, which allows at most 6 starts an ho
 
 **Watchdog.** A faulty sensor can keep a zone calling for heat forever: one that has stopped reporting (the room heats on a fallback temperature), or one stuck on the same reading. Once a zone has called for heat continuously for **Watchdog check after** (**Configure → Settings → Boiler protection**, 240 minutes by default, 0 = off), each room keeping it calling is checked. A room's sensor is doubted if it's stale, or if its reading hasn't changed at all during 2 hours of heating (6 hours of calling, if the zone's heat source says it's off). Until it works again (back on its own sensors, or a stuck reading moves):
 
-- **The room is heated to its normal target by its TRVs' own temperature.** What each TRV was learned to read above the room, before the sensor failed, is taken off.
+- **The room is heated to its normal target by its TRVs' own temperature.** What each TRV was learned to read above the room, before the sensor failed, is taken off. That depends on how hot the radiator is, so the room may be 2 or 3 °C too warm in mild weather.
 - **If its TRVs report no temperature, or theirs is stuck too**, there's nothing to heat by. The room stops calling for heat (except against [frost](#frost-protection)) and its TRVs are set to 16 °C, or its target if lower: they regulate by themselves, so the room stays liveable while other rooms make the boiler run.
 
 The room's `watchdog` attribute shows `sensors_stale` or `sensor_stuck` meanwhile, and the reason is logged. Boosts and manual temperatures are left alone.
 
-A room that's just slow to warm keeps heating. With a coarse sensor, a room holding steady below target on a very cold day can look stuck. Once the reading moves, that sensor isn't doubted again for 12 hours.
+A room that's just slow to warm keeps heating. A room holding steady just below target on a very cold day can look stuck. That does little harm, as its TRVs say about the same; while they agree with the sensor to within 1.5 °C, there's no repair notice. Once the reading moves, that sensor isn't doubted again for 12 hours.
 
 The zone entity shows `heating_demand_requested` (what the rooms want now) next to `heating_demand` (what's being signalled), and `demand_hold` (`min_on`, `min_off` or null) explains any difference. The global entity has `demand_hold` too.
 

@@ -579,10 +579,8 @@ async def test_a_spoiled_offset_doesnt_shut_the_valve_of_a_room_heated_by_its_tr
     for step in range(260):
         trvs[A].set_internal_temperature(21.0 - step / 60)
         await minutes(hass, coordinator, freezer, 1, {"sensor.a": 19.0})
-        if step == 190:
+        if step == 220:
             learned = coordinator.trv_controller.offset_ema["z"]["a"][A]
-        if step == 220:                     # nothing more is learned from a sensor this quiet
-            assert coordinator.trv_controller.offset_ema["z"]["a"][A] == learned
     assert room(coordinator)["watchdog"] == "sensor_stuck"
     assert learned < 0
     assert coordinator.trv_controller.offset_ema["z"]["a"][A] == pytest.approx(2.0, abs=0.4)
@@ -776,3 +774,30 @@ async def test_no_boiler_notice_if_the_default_id_exists_too(hass, trvs):
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert issue(hass, "boiler_automation") is None
+
+
+async def test_offsets_are_still_learned_from_a_coarse_sensor_that_hasnt_moved(hass, trvs, make_coordinator, freezer):
+    """Flat all night, then the radiator warms its TRV in the morning: without learning that,
+    the TRV would shut in a cold room."""
+    trvs[A].set_internal_temperature(18.0)
+    coordinator = make_coordinator(config())
+    await minutes(hass, coordinator, freezer, 220, {"sensor.a": 18.0})
+    trvs[A].set_internal_temperature(24.0)
+    await minutes(hass, coordinator, freezer, 15, {"sensor.a": 18.0})
+    assert trvs[A].valve_open
+
+
+async def test_no_notice_for_a_steady_room_whose_trv_agrees(hass, trvs, make_coordinator, freezer):
+    coordinator = make_coordinator(config())
+
+    def near(minute):
+        trvs[A].set_internal_temperature(18.6 + minute % 7 / 10)
+    trvs[A].set_internal_temperature(18.5)
+    await minutes(hass, coordinator, freezer, 300, {"sensor.a": 18.5}, near)
+    assert room(coordinator)["watchdog"] == "sensor_stuck"
+    assert issue(hass, "sensor_problems") is None
+
+    def apart(minute):
+        trvs[A].set_internal_temperature(21.0 + minute % 7 / 10)
+    await minutes(hass, coordinator, freezer, 15, {"sensor.a": 18.5}, apart)
+    assert "Zone / A" in text(hass, "sensor_problems")

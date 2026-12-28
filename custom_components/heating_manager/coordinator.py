@@ -82,9 +82,11 @@ SENSORS_APART = 4.0
 TRV_COLDER = 5.0                # TRVs normally read warmer than the room, not colder
 DISAGREEMENT_GRACE = timedelta(hours=2)
 DISAGREEMENT_ISSUE = "readings_disagree"
-# TRVs' readings count against a working sensor's (for frost), and no TRV offsets are learned
-# from it, once it hasn't moved for this long: it may be stuck
+# TRVs' readings count against a working sensor's (for frost) once it hasn't moved for this
+# long: it may be stuck
 SENSOR_QUIET_TIME = timedelta(hours=3)
+# A sensor thought to be stuck isn't reported while its room's TRVs agree to within this (°C)
+SENSOR_AGREES = 1.5
 # If a sensor turns out to be stuck, what was learned up to this long after it moved is kept
 SENSOR_TRUSTED_TIME = timedelta(minutes=30)
 # A held room's TRVs are set to its target, but at most this (°C): enough to be safe, if
@@ -646,8 +648,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 needs_heating=needs_heating,
                 # Only learn TRV offsets against the room's own sensors
                 learn_offset=(
-                    source == "local_sensors" and not watchdog and not sensor_quiet
-                    and (not frost_protection or coldest == room_temp)
+                    source == "local_sensors" and not watchdog and (not frost_protection or coldest == room_temp)
                 ),
                 # Not where a TRV's own reading is the room's temperature
                 use_offset=bool(room_config.get(CONF_SENSORS)) and not (
@@ -1388,6 +1389,12 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 elif room_data["held"]:
                     reason = "sensor stale or stuck and no TRV temperature, so it's only heated against frost"
                 elif room_data["watchdog"]:
+                    if (
+                        source == "local_sensors"
+                        and abs(room_data["control_temperature"] - room_data["temperature"]) <= SENSOR_AGREES
+                    ):
+                        # Its TRVs say about the same: most likely the room is just holding steady
+                        continue
                     reason = "sensor stale or stuck, using its TRVs' own temperature"
                 elif room_data["temperature"] is None:
                     reason = "no temperature, so it can't call for heat"
