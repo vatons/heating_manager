@@ -269,7 +269,8 @@ class TemperatureManager:
 
             if temp_sensor_id in self.last_sensor_values:
                 last_data = self.last_sensor_values[temp_sensor_id]
-                if current_time - last_data["timestamp"] < self.sensor_timeout:
+                # (In the future: the clock has been put back, so its age isn't known)
+                if timedelta(0) <= current_time - last_data["timestamp"] < self.sensor_timeout:
                     metadata["source"] = "local_sensors"
                     metadata["last_seen"] = last_data["timestamp"].isoformat()
                     return last_data["value"], metadata

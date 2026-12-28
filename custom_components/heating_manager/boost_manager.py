@@ -14,6 +14,7 @@ from .const import (
     MAX_BOOST_DURATION,
     MAX_BOOST_TEMP,
     MIN_BOOST_DURATION,
+    MIN_TARGET_TEMP,
 )
 from .stored_state import as_number, clean_rooms
 
@@ -222,7 +223,10 @@ class BoostManager:
                 return None
             temperature = as_number(boost_info.get("temperature"))
             end_time = dt_util.parse_datetime(boost_info["end_time"])
-            if temperature is None or end_time is None or end_time.tzinfo is None or end_time <= current_time:
+            if (
+                temperature is None or not MIN_TARGET_TEMP - 1 <= temperature <= MAX_BOOST_TEMP
+                or end_time is None or end_time.tzinfo is None or end_time <= current_time
+            ):
                 return None
             duration = as_number(boost_info.get("duration")) or self.boost_duration
             return {

@@ -87,6 +87,10 @@ DISAGREEMENT_ISSUE = "readings_disagree"
 SENSOR_QUIET_TIME = timedelta(hours=3)
 # A sensor thought to be stuck isn't reported while its room's TRVs agree to within this (°C)
 SENSOR_AGREES = 1.5
+# How long to heat each hour (minutes) for a TRV that says a room is freezing although its
+# sensor, which moves, doesn't; and not once that sensor reads this (°C)
+FROST_DISPUTED_MINUTES = 15
+FROST_DISPUTED_MAX_TEMP = 23.0
 # If a sensor turns out to be stuck, what was learned up to this long after it moved is kept
 SENSOR_TRUSTED_TIME = timedelta(minutes=30)
 # A held room's TRVs are set to its target, but at most this (°C): enough to be safe, if
@@ -256,6 +260,9 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         self._sensor_moved: dict[tuple[str, str], dict[str, Any]] = {}
         # What failed unexpectedly, and since when: (zone_id,), (zone_id, room_id) or ("extra", what)
         self._failures: dict[tuple[str, ...], datetime] = {}
+        # When this update and the one before began
+        self._this_update: datetime | None = None
+        self._previous_update: datetime | None = None
         # An override ended in this update, so the state is saved at once
         self._overrides_expired = False
         # Minutes of each hour the boiler runs for a zone without any temperature (0: off)
@@ -326,6 +333,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         current_time = dt_util.now()
         self.outdoor_temperature = self._read_outdoor_temperature()
         self._overrides_expired = False
+        self._previous_update, self._this_update = self._this_update, dt_util.utcnow()
 
         result = {}
         for zone_id, zone_config in zones.items():
@@ -602,12 +610,19 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         held = bool(watchdog) and control_temp is None
 
         # Frost: the coldest reading counts, of each TRV too. A dead sensor can go on reporting
-        # its last temperature, and an average can hide a freezing TRV. But a sensor that moves
-        # works, so then a TRV that reads far too low mustn't heat its room without end.
+        # its last temperature, and an average can hide a freezing TRV. While the sensor moves,
+        # either may be wrong: a TRV that reads far too low, which mustn't heat its room without
+        # end, or a sensor that has been left in a warm room. So then only for part of each hour,
+        # and not while the sensor says the room is hot, or it's mild outside.
         if watchdog == "sensor_stuck" and estimates:
             readings = estimates
         elif source in ("local_sensors", "restored"):
-            readings = [room_temp, *(usable.values() if sensor_quiet or watchdog else ())]
+            use_trvs = sensor_quiet or watchdog or (
+                self._in_first_minutes(FROST_DISPUTED_MINUTES)
+                and room_temp is not None and room_temp < FROST_DISPUTED_MAX_TEMP
+                and not self._is_mild_outside()
+            )
+            readings = [room_temp, *(usable.values() if use_trvs else ())]
         else:
             readings = [room_temp, *estimates]
         coldest = min((t for t in readings if t is not None), default=None)
@@ -704,6 +719,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         ):
             moved = self._sensor_moved[key] = {
                 "value": room_temp, "since": now, "offsets": self.trv_controller.offsets(*key),
+                "devices": self._room_devices(*key),
             }
         elif room_temp is not None and now - moved["since"] < SENSOR_TRUSTED_TIME:
             moved["offsets"] = self.trv_controller.offsets(*key)
@@ -726,13 +742,21 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         since = self._blind_since.setdefault(zone_id, now)
         if since > now:         # the clock has been put back
             since = self._blind_since[zone_id] = now
-        if not self.failsafe_minutes or (
-            self.outdoor_temperature is not None and self.outdoor_temperature >= FAILSAFE_MAX_OUTDOOR
-        ):
+        if not self.failsafe_minutes or self._is_mild_outside():
             return False
         # By the clock, so all zones run together: a boiler they share would otherwise run
         # for each in turn
-        return now - since >= SENSOR_PROBLEM_GRACE and now.minute < self.failsafe_minutes
+        return now - since >= SENSOR_PROBLEM_GRACE and self._in_first_minutes(self.failsafe_minutes)
+
+    def _is_mild_outside(self) -> bool:
+        return self.outdoor_temperature is not None and self.outdoor_temperature >= FAILSAFE_MAX_OUTDOOR
+
+    def _in_first_minutes(self, minutes: int) -> bool:
+        """Whether it's the first minutes of the hour, or the first update since they began
+        (updates can be 10 minutes apart)."""
+        now = dt_util.utcnow()
+        hour = now.replace(minute=0, second=0, microsecond=0)
+        return now.minute < minutes or (self._previous_update is not None and self._previous_update < hour)
 
     @callback
     def _expire_overrides(self, zone_id: str, zone_config: dict, current_time: datetime) -> bool:
@@ -942,7 +966,11 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         if fault is None:
             return None
         if fault["reason"] == "sensors_stale":
-            recovered = source == "local_sensors"
+            room_config = self.config["zones"][zone_id][CONF_ROOMS][room_id]
+            recovered = source == "local_sensors" or not room_config.get(CONF_SENSORS)
+        elif source == "local_sensors" and fault.get("source", source) not in ("local_sensors", "restored"):
+            # It was a fallback that was stuck; the room has a working sensor of its own now
+            recovered = True
         else:
             # Another source's reading (a fallback, while the sensor drops out) says nothing
             recovered = (
@@ -1048,6 +1076,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             )
             self.watchdog_faults[key] = {
                 "reason": reason, "value": room_data["temperature"], "source": source,
+                "devices": self._room_devices(*key),
             }
             room_data["watchdog"] = reason
             if reason == "sensor_stuck" and source == "trv":
@@ -1263,8 +1292,9 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                         reason = "not taking commands"
                     elif trv_id in self.trv_controller.held:
                         # Not being told anything now, so no news of whether it would do
-                        # it. One that was reported stays so if it's still plain to see
-                        if known is None or (reason := self.trv_controller.not_following(trv_id)) is None:
+                        # it. One that was reported stays so while nothing about it has changed
+                        reason = self.trv_controller.not_following(trv_id)
+                        if known is None or reason != known[1]:
                             continue
                     elif (reason := self.trv_controller.not_following(trv_id)) is not None:
                         pass
@@ -1804,6 +1834,12 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             else:
                 self._restore("analytics log", lambda: self.heating_analytics.restore_log(log, keep=keep))
 
+    def _room_devices(self, zone_id: str, room_id: str) -> list[str]:
+        """The room's sensors and TRVs, to tell whether they've been changed."""
+        zone = as_dict(self.config.get("zones", {}).get(zone_id))
+        room = as_dict(as_dict(zone.get(CONF_ROOMS)).get(room_id))
+        return sorted([*self.temperature_manager.get_sensor_entity_ids(room), *(room.get("trvs") or [])])
+
     def _restore_doubts(self, stored: dict) -> None:
         """Carry on doubting the sensors and TRVs that were stuck before the restart."""
         def entries(name: str, length: int) -> list:
@@ -1817,22 +1853,30 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
 
         for key, fault in entries("sensors", 3):
             fault = as_dict(fault)
+            if fault.get("devices") != self._room_devices(*key):
+                continue        # about sensors or TRVs that have been replaced since
             value = as_number(fault.get("value"))
             if fault.get("reason") == "sensors_stale" or (fault.get("reason") == "sensor_stuck" and value is not None):
                 self.watchdog_faults[key] = {
                     "reason": fault["reason"], "value": value, "source": str(fault.get("source")),
+                    "devices": fault["devices"],
                 }
         for key, value in entries("trvs", 4):
             if as_number(value) is not None:
                 self._trv_stuck[key] = value
         for key, moved in entries("moved", 3):
             moved = as_dict(moved)
+            if moved.get("devices") != self._room_devices(*key):
+                continue
             since = dt_util.parse_datetime(moved["since"]) if isinstance(moved.get("since"), str) else None
             if as_number(moved.get("value")) is not None and since is not None and since.tzinfo is not None:
-                self._sensor_moved[key] = {"value": moved["value"], "since": since, "offsets": {
-                    trv_id: offset for trv_id, offset in as_dict(moved.get("offsets")).items()
-                    if as_number(offset) is not None
-                }}
+                self._sensor_moved[key] = {
+                    "value": moved["value"], "since": since, "devices": moved["devices"],
+                    "offsets": {
+                        trv_id: offset for trv_id, offset in as_dict(moved.get("offsets")).items()
+                        if as_number(offset) is not None
+                    },
+                }
 
     def _drop_deleted_rooms(self, data: dict, key: str) -> None:
         zones = self.config.get("zones", {})
@@ -1889,7 +1933,8 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 "sensors": [[*key, fault] for key, fault in self.watchdog_faults.items()],
                 "trvs": [[*key, value] for key, value in self._trv_stuck.items()],
                 "moved": [
-                    [*key, {**moved, "since": moved["since"].isoformat()}] for key, moved in self._sensor_moved.items()
+                    [*key, {**moved, "since": moved["since"].isoformat()}]
+                    for key, moved in self._sensor_moved.items()
                 ],
             },
         }
