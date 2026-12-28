@@ -132,14 +132,6 @@ class _LineFit:
             return None
         return (self.n * self.sum_ty - self.sum_t * self.sum_y) / denominator
 
-    def time_at(self, temperature: float) -> datetime | None:
-        """When the fitted line passes a temperature (None if it's flat or falling)."""
-        slope = self.slope()
-        if slope is None or slope <= 0:
-            return None
-        intercept = (self.sum_y - slope * self.sum_t) / self.n
-        return self.origin + timedelta(hours=(temperature - intercept) / slope)
-
     @property
     def mean_temperature(self) -> float:
         return self.sum_y / self.n

@@ -1,6 +1,9 @@
 #ignore the python cache directory
 **/__pycache__/
 
+# Personal Claude Code settings
+.claude/settings.local.json
+
 # Test environment
 .venv/
 .pytest_cache/

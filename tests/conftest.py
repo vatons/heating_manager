@@ -31,7 +31,12 @@ from pytest_homeassistant_custom_component.common import (
 )
 
 from custom_components.heating_manager.coordinator import HeatingManagerCoordinator
-from custom_components.heating_manager.entry_data import zones_to_subentries
+from custom_components.heating_manager.entry_data import (
+    default_settings,
+    new_zone,
+    unique_id_for,
+    zones_to_subentries,
+)
 from custom_components.heating_manager.const import (
     DEFAULT_ANALYTICS_MIN_SAMPLES,
     DEFAULT_BOOST_DURATION,
@@ -273,3 +278,18 @@ def entry_from_options(options: dict, **kwargs) -> MockConfigEntry:
         subentries_data=zones_to_subentries(options.get("zones") or {}),
         **kwargs,
     )
+
+
+def device_subentries(device) -> set[str | None]:
+    """The config subentries a device belongs to (one since a later Home Assistant)."""
+    if hasattr(device, "config_subentry_id"):
+        return {device.config_subentry_id}
+    return set().union(*device.config_entries_subentries.values())
+
+
+def new_options(first_zone_name: str | None = None) -> dict:
+    """An entry's options as the setup flow makes them, optionally with a first zone."""
+    zones = {}
+    if first_zone_name:
+        zones[unique_id_for(first_zone_name, {}, "zone_1")] = new_zone(first_zone_name)
+    return {"settings": default_settings(), "zones": zones}

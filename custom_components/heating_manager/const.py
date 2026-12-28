@@ -15,7 +15,6 @@ CONF_UPDATE_INTERVAL = "update_interval"
 CONF_FALLBACK_MODE = "fallback_mode"
 CONF_MINIMUM_TEMP = "minimum_temp"
 CONF_FROST_PROTECTION_TEMP = "frost_protection_temp"
-CONF_AWAY_MODE = "away_mode"
 CONF_HEATING_DEMAND_MODE = "heating_demand_mode"
 CONF_MONITORING_ONLY = "monitoring_only"
 # Optional per zone: an entity that's on while the boiler/heat source heats this zone
@@ -37,7 +36,6 @@ CONF_ANALYTICS_HISTORY_SIZE = "analytics_history_size"   # no longer used (3.6);
 CONF_OUTDOOR_TEMPERATURE = "outdoor_temperature"
 CONF_ANALYTICS_MIN_SAMPLES = "analytics_min_samples"
 CONF_DERIVATIVE_SMOOTHING = "derivative_smoothing_factor"
-CONF_MAX_TEMP_CHANGE_PER_MIN = "max_temp_change_per_minute"
 
 # Schedule keys
 CONF_WEEKDAY = "weekday"
@@ -74,7 +72,6 @@ DEFAULT_MIN_BOILER_OFF_TIME = 0       # minutes
 
 # Analytics defaults
 DEFAULT_ANALYTICS_ENABLED = True
-DEFAULT_ANALYTICS_HISTORY_SIZE = 30  # Keep last 30 readings per room
 DEFAULT_ANALYTICS_MIN_SAMPLES = 3    # Need at least 3 samples for derivative
 DEFAULT_DERIVATIVE_SMOOTHING = 0.3   # EMA smoothing factor for derivatives
 DEFAULT_MAX_TEMP_CHANGE_PER_MIN = 0.5  # Max plausible °C/min change
@@ -110,15 +107,8 @@ HEATING_DEMAND_MODE_ANY_ROOM = "any_room"
 HEATING_DEMAND_MODE_ZONE_AVERAGE = "zone_average"
 
 # Attributes
-ATTR_ZONE_ID = "zone_id"
-ATTR_ROOM_ID = "room_id"
 ATTR_BOOST_DURATION = "duration"
 ATTR_BOOST_TEMP = "temperature"
-ATTR_BOOST_END_TIME = "boost_end_time"
-ATTR_CURRENT_SCHEDULE = "current_schedule"
-ATTR_NEXT_SCHEDULE = "next_schedule"
-ATTR_ROOM_TEMPS = "room_temperatures"
-ATTR_AWAY_MODE = "away_mode"
 ATTR_MODE = "mode"
 
 # Services
@@ -131,6 +121,5 @@ SERVICE_SET_MODE = "set_mode"
 STORAGE_KEY = f"{DOMAIN}.storage"
 STORAGE_VERSION = 2  # v2: room_heating_state now nested under {"room_heating_state": ..., "zone_avg_heating_active": ...}
 
-# Update coordinator
-UPDATE_INTERVAL = timedelta(seconds=DEFAULT_UPDATE_INTERVAL)
+# A sensor that hasn't reported for this long isn't used
 SENSOR_TIMEOUT = timedelta(minutes=DEFAULT_SENSOR_TIMEOUT)

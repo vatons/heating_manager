@@ -22,6 +22,7 @@ A heated room has had no working sensor for 10 minutes, on top of the 30 minutes
 - Ensure TRV entity IDs in config match actual entities
 - Check TRV is online and responding to Home Assistant
 - Verify the climate integration for your TRVs supports `set_temperature` service
+- A log warning that a TRV "isn't answering commands" means its integration accepted the command but never finished it: check that integration, the hub and the TRV's battery
 - A TRV that doesn't move while its room is cold: check `held` in the room entity's `trv_control.trvs` attributes. It's `true` while no heat can reach the room (the zone isn't calling and its heat source is off); the TRV is raised as soon as the zone calls or heat flows
 
 ## Temperature Readings Incorrect

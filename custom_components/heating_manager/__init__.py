@@ -388,6 +388,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: HeatingManagerConfigEnt
     if unloaded:
         coordinator = entry.runtime_data
         await coordinator.async_shutdown()
+        coordinator.trv_controller.cancel_pending()
         await coordinator.async_save_state()
         ir.async_delete_issue(hass, DOMAIN, MISSING_ENTITIES_ISSUE)
         ir.async_delete_issue(hass, DOMAIN, SENSOR_PROBLEMS_ISSUE)

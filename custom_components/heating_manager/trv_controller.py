@@ -7,6 +7,7 @@ While no heat can reach a room (its zone isn't calling and the heat source is of
 a command that would raise a TRV's setpoint (open its valve) is held back; lowering
 one is always sent.
 """
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
@@ -33,6 +34,13 @@ _LOGGER = logging.getLogger(__name__)
 RESEND_INTERVAL = timedelta(minutes=30)
 # Setpoints closer than this (in the TRV's unit) are the same
 SETPOINT_TOLERANCE = 0.05
+# How long one update waits for TRVs to answer, in all (seconds). The boiler signal
+# follows the update, so a TRV that hangs mustn't hold it up.
+MAX_WAIT = 10
+# A TRV that answers within this (seconds) isn't slow
+FAST_ANSWER = 5
+# A TRV that hasn't answered by then (seconds) is sent its setpoint again
+SEND_TIMEOUT = 120
 # Some TRVs round setpoints without saying so (no target_temp_step), so they never report
 # the one sent. After this many sends that leave the TRV at the same nearby setpoint,
 # that's taken as its answer, until RESEND_INTERVAL has passed.
@@ -103,6 +111,10 @@ class TRVController:
         # trv_id -> when a setpoint was last sent (not saved: sent again after a restart)
         self._last_sent: dict[str, datetime] = {}
         self._unconfirmed: dict[str, _Sent] = {}
+        # Commands TRVs haven't answered yet, and TRVs warned about for being slow
+        self._sending: dict[str, asyncio.Task] = {}
+        self._slow: set[str] = set()
+        self._wait_left = MAX_WAIT
         # TRVs whose raise is being held back because no heat can reach them
         self.held: set[str] = set()
 
@@ -389,36 +401,16 @@ class TRVController:
         if not is_off and self._unchanged(trv_id, reported, command):
             return
 
-        # Send command to TRV
-        try:
-            # Check if climate domain is available
-            if not self.hass.services.has_service("climate", "set_temperature"):
-                _LOGGER.debug(
-                    "Climate service not yet available, skipping TRV %s update", trv_id
-                )
-                return
+        # Check if climate domain is available
+        if not self.hass.services.has_service("climate", "set_temperature"):
+            _LOGGER.debug("Climate service not yet available, skipping TRV %s update", trv_id)
+            return
 
-            # A TRV that is off ignores setpoints, so switch it back to heat.
-            if (
-                is_off
-                and "heat" in (trv_state.attributes.get("hvac_modes") or [])
-            ):
-                _LOGGER.warning("TRV %s is off, switching it to heat", trv_id)
-                await self.hass.services.async_call(
-                    "climate",
-                    "set_hvac_mode",
-                    {"entity_id": trv_id, "hvac_mode": "heat"},
-                    blocking=True,
-                )
-
-            await self.hass.services.async_call(
-                "climate",
-                "set_temperature",
-                {"entity_id": trv_id, "temperature": command},
-                blocking=True,
-            )
-            self._record_sent(trv_id, command)
-
+        # A TRV that is off ignores setpoints, so switch it back to heat.
+        switch_on = is_off and "heat" in (trv_state.attributes.get("hvac_modes") or [])
+        if switch_on and trv_id not in self._sending:
+            _LOGGER.warning("TRV %s is off, switching it to heat", trv_id)
+        if await self._send(trv_id, command, switch_on):
             _LOGGER.info(
                 "Set TRV %s: target=%.1f°C, setpoint=%.1f°C "
                 "(room=%.1f°C, trv_internal=%.1f°C, overshoot=%.1f°C)",
@@ -427,10 +419,6 @@ class TRVController:
                 trv_internal_temp if trv_internal_temp else 0,
                 trv_setpoint - target_temp
             )
-        except Exception as err:
-            # Don't let TRV errors break the entire coordinator update, but make
-            # them visible: an undelivered setpoint means the TRV is uncontrolled.
-            _LOGGER.error("Error setting TRV %s temperature: %s", trv_id, err)
 
     async def set_trv_setpoint(self, trv_id: str, setpoint: float) -> bool:
         """Send a fixed setpoint to a TRV, fitted to its limits.
@@ -443,18 +431,83 @@ class TRVController:
         self.held.discard(trv_id)
         if self._unchanged(trv_id, _reported_setpoint(trv_state), command):
             return True
+        return await self._send(trv_id, command)
+
+    def start_update(self) -> None:
+        """A coordinator update starts: it may wait for TRVs for MAX_WAIT in all."""
+        self._wait_left = MAX_WAIT
+
+    async def _send(self, trv_id: str, command: float, switch_on: bool = False) -> bool:
+        """Send a TRV its setpoint, waiting for it only as long as the update can spare.
+
+        A TRV that takes longer (its integration or network hangs) carries on in the
+        background, so it can't hold up the other TRVs or the boiler signal. Until it
+        answers or SEND_TIMEOUT passes it isn't sent anything else; the update after
+        that sends what's wanted by then. Returns True if the command was delivered.
+        """
+        if trv_id in self._sending:
+            _LOGGER.debug("TRV %s: still waiting for its last command", trv_id)
+            return False
+        task = self.hass.async_create_background_task(
+            self._deliver(trv_id, command, switch_on), f"heating_manager set {trv_id}"
+        )
+        self._sending[trv_id] = task
+        task.add_done_callback(lambda _: self._sending.pop(trv_id, None))
+        # No waiting for a TRV already known to be slow
+        wait = 0 if trv_id in self._slow else self._wait_left
+        started = self.hass.loop.time()
+        await asyncio.wait({task}, timeout=wait)
+        waited = self.hass.loop.time() - started
+        self._wait_left = max(0.0, self._wait_left - waited)
+        if not task.done():
+            # Not its fault if an earlier TRV used up the time
+            if waited >= FAST_ANSWER:
+                self._mark_slow(trv_id)
+            return False
+        return not task.cancelled() and task.result()
+
+    async def _deliver(self, trv_id: str, command: float, switch_on: bool) -> bool:
+        """Make the service calls. Errors are logged, not raised: one unreachable TRV
+        mustn't break the update, but an undelivered setpoint means it's uncontrolled."""
+        started = self.hass.loop.time()
         try:
-            await self.hass.services.async_call(
-                "climate",
-                "set_temperature",
-                {"entity_id": trv_id, "temperature": command},
-                blocking=True,
-            )
+            async with asyncio.timeout(SEND_TIMEOUT):
+                if switch_on:
+                    await self.hass.services.async_call(
+                        "climate", "set_hvac_mode",
+                        {"entity_id": trv_id, "hvac_mode": "heat"},
+                        blocking=True,
+                    )
+                await self.hass.services.async_call(
+                    "climate", "set_temperature",
+                    {"entity_id": trv_id, "temperature": command},
+                    blocking=True,
+                )
+        except TimeoutError:
+            self._mark_slow(trv_id)
+            _LOGGER.debug("TRV %s: no answer in %d seconds, giving up on this command", trv_id, SEND_TIMEOUT)
+            return False
         except Exception as err:
             _LOGGER.error("Error setting TRV %s temperature: %s", trv_id, err)
             return False
         self._record_sent(trv_id, command)
+        if trv_id in self._slow and self.hass.loop.time() - started < FAST_ANSWER:
+            self._slow.discard(trv_id)
+            _LOGGER.info("TRV %s answers promptly again", trv_id)
         return True
+
+    def _mark_slow(self, trv_id: str) -> None:
+        if trv_id not in self._slow:
+            self._slow.add(trv_id)
+            _LOGGER.warning(
+                "TRV %s isn't answering commands: heating carries on without waiting for it, "
+                "but its setpoint may be out of date", trv_id,
+            )
+
+    def cancel_pending(self) -> None:
+        """Drop commands still waiting for a TRV (the integration is unloading)."""
+        for task in list(self._sending.values()):
+            task.cancel()
 
     def _unchanged(self, trv_id: str, reported: float | None, command: float) -> bool:
         """The TRV already has this setpoint (or its rounding of it), sent recently enough."""

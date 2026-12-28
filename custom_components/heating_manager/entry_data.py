@@ -241,13 +241,6 @@ def new_zone(name: str) -> dict[str, Any]:
     }
 
 
-def new_options(first_zone_name: str | None = None) -> dict[str, Any]:
-    zones = {}
-    if first_zone_name:
-        zones[unique_id_for(first_zone_name, {}, "zone_1")] = new_zone(first_zone_name)
-    return {OPT_SETTINGS: default_settings(), OPT_ZONES: zones}
-
-
 def period_minutes(period: dict) -> set[int]:
     """Minutes of the day a period covers (handles midnight wrap and all-day)."""
     start, end = parse_time(period.get(CONF_START)), parse_time(period.get(CONF_END))
@@ -283,27 +276,11 @@ def schedule_overlaps(zone_name: str, schedule: dict) -> list[str]:
     return problems
 
 
-def format_period(period: dict) -> str:
-    return f"{period[CONF_START]}–{period[CONF_END]}: {period[CONF_TEMPERATURE]:g}°C"
-
-
 # ---------------------------------------------------------------------------
 # TRVs shared between rooms
 # ---------------------------------------------------------------------------
 # A TRV in two rooms gets two conflicting setpoints every update and flips
 # between them, so each TRV belongs to the first room (in config order) only.
-
-def trv_owner(zones: dict, trv_id: str, exclude: tuple[str, str] | None = None) -> tuple[str, str] | None:
-    """(zone_id, room_id) of the room that has trv_id, ignoring exclude."""
-    for zone_id, zone in zones.items():
-        rooms = zone.get(CONF_ROOMS) if isinstance(zone, dict) else None
-        if not isinstance(rooms, dict):
-            continue
-        for room_id, room in rooms.items():
-            if (zone_id, room_id) != exclude and isinstance(room, dict) and trv_id in (room.get(CONF_TRVS) or []):
-                return zone_id, room_id
-    return None
-
 
 def room_label(zones: dict, zone_id: str, room_id: str) -> str:
     zone = zones.get(zone_id, {})

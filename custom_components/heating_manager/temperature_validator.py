@@ -1,9 +1,5 @@
 """Temperature validation for Heating Manager."""
-import logging
-
 from .const import MIN_VALID_TEMP, MAX_VALID_TEMP
-
-_LOGGER = logging.getLogger(__name__)
 
 
 class TemperatureValidator:
@@ -16,6 +12,8 @@ class TemperatureValidator:
             max_change_per_min: Maximum plausible temperature change per minute in °C
         """
         self.max_change_per_min = max_change_per_min
+        # Why the last rejected reading was rejected, for the caller to log
+        self.problem = ""
 
     def is_plausible_change(
         self, current: float, previous: float | None, time_delta_seconds: float
@@ -39,10 +37,7 @@ class TemperatureValidator:
                 # Re-reading an unchanged value is always plausible
                 return True
             # Invalid time delta
-            _LOGGER.warning(
-                "Invalid time delta for plausibility check: %s seconds",
-                time_delta_seconds,
-            )
+            self.problem = f"changed from {previous:.1f}°C without time passing"
             return False
 
         time_delta_minutes = time_delta_seconds / 60.0
@@ -50,12 +45,9 @@ class TemperatureValidator:
         actual_change = abs(current - previous)
 
         if actual_change > max_change:
-            _LOGGER.warning(
-                "Temperature change of %.2f°C in %.1f minutes exceeds maximum plausible change of %.2f°C (%.2f°C/min)",
-                actual_change,
-                time_delta_minutes,
-                max_change,
-                self.max_change_per_min,
+            self.problem = (
+                f"changed {actual_change:.2f}°C in {time_delta_minutes:.1f} minutes, "
+                f"more than the plausible {max_change:.2f}°C"
             )
             return False
 
@@ -71,12 +63,7 @@ class TemperatureValidator:
             True if temperature is in valid range, False otherwise
         """
         if not (MIN_VALID_TEMP <= temp <= MAX_VALID_TEMP):
-            _LOGGER.warning(
-                "Temperature %.1f°C is outside valid range (%.1f°C to %.1f°C)",
-                temp,
-                MIN_VALID_TEMP,
-                MAX_VALID_TEMP,
-            )
+            self.problem = f"outside {MIN_VALID_TEMP:.0f} to {MAX_VALID_TEMP:.0f}°C"
             return False
 
         return True

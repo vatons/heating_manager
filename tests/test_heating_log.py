@@ -149,8 +149,6 @@ def test_storage_from_before_the_log_restores(analytics):
 def test_full_logs_stay_small_on_disk():
     """Worst case: every room's log full, every field filled, as Home Assistant writes it
     (indented JSON). Under 28 KB a room."""
-    from homeassistant.helpers.json import prepare_save_json
-
     analytics = HeatingAnalytics(min_stretches=1, learning_rate=0.3)
     entry = {
         "start": "2026-01-14T06:05:00.123456+00:00", "minutes": 179.9, "continued": False,
@@ -162,7 +160,7 @@ def test_full_logs_stay_small_on_disk():
     for zone in range(3):
         for room in range(5):
             analytics._room(f"zone_{zone}", f"room_{room}").log = [dict(entry)] * LOG_SIZE
-    _, data = prepare_save_json(analytics.get_log_for_storage())
+    data = json.dumps(analytics.get_log_for_storage(), indent=2)
     assert len(data) < 15 * 28_000          # 15 rooms
     restored = HeatingAnalytics(min_stretches=1, learning_rate=0.3)
     restored.restore_log(json.loads(data))

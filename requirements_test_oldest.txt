@@ -1,0 +1,6 @@
+# The oldest supported Home Assistant (README, hacs.json): 2025.7.0 (Python 3.13)
+pytest-homeassistant-custom-component==0.13.260
+# As pinned by that Home Assistant (package_constraints.txt)
+habluetooth==3.49.0
+# Its aiodns doesn't work with pycares 5
+pycares<5
