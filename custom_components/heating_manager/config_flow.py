@@ -55,6 +55,8 @@ from .entry_data import (
     OPT_SETTINGS,
     OPT_ZONES,
     SETTINGS_BY_KEY,
+    clean_sensor,
+    setting_problem,
     SUBENTRY_ZONE,
     SettingSpec,
     all_room_ids,
@@ -94,7 +96,7 @@ SETTINGS_SECTIONS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     ("temperatures", ("minimum_temp", "frost_protection_temp"), False),
     ("heating_demand", ("heating_demand_mode", "heating_deadband"), False),
     ("boiler", ("min_boiler_on_time", "min_boiler_off_time", "max_heating_duration"), False),
-    ("sensors", ("fallback_mode", "sensor_timeout", "outdoor_temperature"), False),
+    ("sensors", ("fallback_mode", "sensor_timeout", "failsafe_minutes", "outdoor_temperature"), False),
     ("boost", ("boost_duration",), False),
     ("trv_control", (
         "trv_overshoot_enabled", "trv_overshoot_max", "trv_overshoot_threshold",
@@ -358,7 +360,7 @@ def _zone_form_values(data: dict) -> dict:
             CONF_LAST_SEEN: [
                 {"temperature": sensor["temperature"], CONF_LAST_SEEN: sensor[CONF_LAST_SEEN]}
                 for room in rooms
-                for sensor in room.get(CONF_SENSORS) or []
+                for sensor in map(clean_sensor, room.get(CONF_SENSORS) or [])
                 if sensor.get(CONF_LAST_SEEN)
             ],
         },
@@ -713,6 +715,8 @@ class HeatingManagerOptionsFlow(OptionsFlow):
                         key: value
                         for key, value in imported[OPT_SETTINGS].items()
                         if key in content and key in SETTINGS_BY_KEY
+                        # Out of range or the like: listed as a problem; leave it as it is
+                        and not setting_problem(SETTINGS_BY_KEY[key], content[key])
                     } if user_input.get(CONF_IMPORT_SETTINGS) else {}
                     self._pending_import = {
                         OPT_ZONES: imported[OPT_ZONES],

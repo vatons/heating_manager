@@ -181,6 +181,8 @@ class _Stretch:
 
 # Longer estimates (minutes) aren't given
 MAX_ETA_MINUTES = 7 * 24 * 60
+# More than this many stretches can't be right (and wouldn't fit in the saved file)
+MAX_COUNT = 1_000_000
 
 
 @dataclass
@@ -227,7 +229,7 @@ class _Room:
                 continue
             if not math.isfinite(value):
                 raise ValueError(f"{key} is {value}")
-            setattr(room, key, int(value) if key.endswith("stretches") else float(value))
+            setattr(room, key, int(min(value, MAX_COUNT)) if key.endswith("stretches") else float(value))
         if (last_heated_at := data.get("last_heated_at")) is not None:
             room.last_heated_at = dt_util.parse_datetime(last_heated_at)
         return room

@@ -9,7 +9,7 @@ Every entity, preset, action and attribute.
 Entity IDs are based on names. Installs migrated from YAML keep their existing entity IDs.
 
 **Global:**
-- `climate.heating_manager` - Global climate entity showing combined heating demand across all zones
+- `climate.heating_manager` (another ID on some installations that began with YAML) - Global climate entity showing combined heating demand across all zones
 
 **Per Zone:**
 - `climate.<zone name>` (e.g. `climate.downstairs`) - Zone climate entity with manual temperature adjustment and heating demand status
@@ -24,7 +24,7 @@ Entity IDs are based on names. Installs migrated from YAML keep their existing e
   - **Heating Status**:
     - `needs_heating` - Boolean indicating if heating is required
     - `away_mode` - Current away mode status
-    - `watchdog` - `sensors_stale` or `sensor_stuck` while the [watchdog](heating-demand.md#boiler-protection) holds the room
+    - `watchdog` - `sensors_stale` or `sensor_stuck` while the [watchdog](heating-demand.md#boiler-protection) doubts the room's sensors, and heats it by its TRVs' own temperature
     - `frost_protection` - The room is being heated to keep it from [freezing](heating-demand.md#frost-protection)
   - **Boost** (grouped object):
     - `boost.temperature` - Boost target temperature (null if not active)

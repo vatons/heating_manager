@@ -19,7 +19,10 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     DEFAULT_TRV_DEFAULT_OFFSET,
+    MAX_TRV_CORRECTION,
+    MAX_TRV_OFFSET,
     MAX_VALID_TEMP,
+    MIN_TRV_OFFSET,
     MIN_VALID_TEMP,
     TRV_DEFICIT_LARGE_THRESHOLD,
     TRV_DEFICIT_MEDIUM_THRESHOLD,
@@ -120,6 +123,8 @@ class TRVController:
         self._slow: set[str] = set()
         # TRVs whose last command failed or was never answered
         self.undelivered: set[str] = set()
+        # trv_id -> the last setpoint it should have, and whether for heating (so not off)
+        self._wanted: dict[str, tuple[float, bool]] = {}
         self._wait_left = MAX_WAIT
         # TRVs whose raise is being held back because no heat can reach them
         self.held: set[str] = set()
@@ -134,6 +139,7 @@ class TRVController:
         trv_internal_temp: float | None,
         needs_heating: bool,
         learn_offset: bool = True,
+        use_offset: bool = True,
     ) -> float:
         """Calculate optimal TRV setpoint using dynamic sensor offset.
 
@@ -148,6 +154,7 @@ class TRVController:
             learn_offset: Update the learned offset from this reading. False when
                 room_temp is a fallback (zone average, TRV, stale value) rather
                 than the room's own sensors.
+            use_offset: False when room_temp is this TRV's own reading, as it is.
 
         Returns:
             Optimal TRV setpoint temperature (°C)
@@ -176,7 +183,7 @@ class TRVController:
             self._update_offset_ema(zone_id, room_id, trv_id, current_offset)
 
         # Get learned EMA offset for this TRV
-        ema_offset = self._get_ema_offset(zone_id, room_id, trv_id)
+        ema_offset = self._get_ema_offset(zone_id, room_id, trv_id) if use_offset else 0.0
 
         _LOGGER.debug(
             "TRV offset tracking - Zone: %s, Room: %s, TRV: %s | "
@@ -245,6 +252,7 @@ class TRVController:
 
         Uses exponential moving average: EMA_new = α × current + (1 - α) × EMA_old
         """
+        offset = max(MIN_TRV_OFFSET, min(offset, MAX_TRV_OFFSET))
         # Initialize nested dictionaries if needed
         if zone_id not in self.offset_ema:
             self.offset_ema[zone_id] = {}
@@ -292,6 +300,28 @@ class TRVController:
             zone_id, room_id, trv_id, self.default_offset
         )
         return self.default_offset
+
+    def learned_offset(self, zone_id: str, room_id: str, trv_id: str) -> float:
+        """How much warmer than its room this TRV has been reading, to take off its reading.
+
+        Never negative (so not added): too cold a guess only heats a little too much.
+        """
+        return max(0.0, min(self._get_ema_offset(zone_id, room_id, trv_id), MAX_TRV_CORRECTION))
+
+    def not_following(self, trv_id: str) -> str | None:
+        """How a TRV differs from what it was told, or None. Its integration may accept every
+        command although the TRV (flat battery, out of range) never gets one."""
+        if trv_id not in self._wanted or (state := self.hass.states.get(trv_id)) is None:
+            return None
+        command, for_heating = self._wanted[trv_id]
+        if state.state == "unknown":
+            return "not reporting (unknown)"
+        if state.state == "off":
+            return "off, and doesn't switch to heat" if for_heating else None
+        reported = _reported_setpoint(state)
+        if reported is None or self._celsius_apart(reported, command) <= ROUNDING_LIMIT:
+            return None
+        return f"told to go to {command:g}° but still at {reported:g}°"
 
     def get_offset_history_for_storage(self) -> dict[str, Any]:
         """Serialize offset EMA for persistent storage.
@@ -369,6 +399,7 @@ class TRVController:
         needs_heating: bool,
         learn_offset: bool = True,
         allow_raise: bool = True,
+        use_offset: bool = True,
     ) -> None:
         """Set TRV temperature with intelligent setpoint calculation.
 
@@ -392,7 +423,7 @@ class TRVController:
         trv_setpoint = self.calculate_trv_setpoint(
             zone_id, room_id, trv_id,
             room_temp, target_temp, trv_internal_temp, needs_heating,
-            learn_offset=learn_offset,
+            learn_offset=learn_offset, use_offset=use_offset,
         )
 
         # Fit the setpoint to what this TRV accepts (in its unit). Home Assistant
@@ -412,6 +443,7 @@ class TRVController:
             self.held.add(trv_id)
             return
         self.held.discard(trv_id)
+        self._wanted[trv_id] = (command, True)
         if not is_off and self._unchanged(trv_id, reported, command):
             return
 
@@ -443,6 +475,7 @@ class TRVController:
         trv_state = self.hass.states.get(trv_id)
         command = self._apply_trv_limits(trv_id, trv_state, setpoint)
         self.held.discard(trv_id)
+        self._wanted[trv_id] = (command, False)
         if self._unchanged(trv_id, _reported_setpoint(trv_state), command):
             return True
         return await self._send(trv_id, command)

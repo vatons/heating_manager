@@ -60,8 +60,8 @@ def is_legacy_schedule(schedule: Any) -> bool:
     return any(
         isinstance(entry, dict) and CONF_END in entry
         for day in (CONF_WEEKDAY, CONF_WEEKEND)
-        for entry in (schedule.get(day) or [])
         if isinstance(schedule.get(day), list)
+        for entry in schedule[day]
     )
 
 

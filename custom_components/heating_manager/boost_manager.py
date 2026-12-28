@@ -11,7 +11,9 @@ from .const import (
     CONF_SENSORS,
     CONF_ZONES,
     DEFAULT_BOOST_TEMP_INCREASE,
+    MAX_BOOST_DURATION,
     MAX_BOOST_TEMP,
+    MIN_BOOST_DURATION,
 )
 from .stored_state import as_number, clean_rooms
 
@@ -33,7 +35,11 @@ class BoostManager:
             return
         if room_id not in self.boost_state[zone_id]:
             return
-        if current_time > self.boost_state[zone_id][room_id]["end_time"]:
+        boost = self.boost_state[zone_id][room_id]
+        # More time left than it was set for: the clock has been put back, so when it
+        # should end isn't known
+        left = boost["end_time"] - current_time
+        if left < timedelta(0) or left > timedelta(minutes=boost["duration"] + 1):
             del self.boost_state[zone_id][room_id]
             if not self.boost_state[zone_id]:
                 del self.boost_state[zone_id]
@@ -218,10 +224,11 @@ class BoostManager:
             end_time = dt_util.parse_datetime(boost_info["end_time"])
             if temperature is None or end_time is None or end_time.tzinfo is None or end_time <= current_time:
                 return None
+            duration = as_number(boost_info.get("duration")) or self.boost_duration
             return {
                 "temperature": temperature,
                 "end_time": end_time,
-                "duration": as_number(boost_info.get("duration")) or self.boost_duration,
+                "duration": min(max(duration, MIN_BOOST_DURATION), MAX_BOOST_DURATION),
             }
 
         self.boost_state = clean_rooms(stored_boost, clean)

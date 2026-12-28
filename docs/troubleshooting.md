@@ -16,11 +16,27 @@ Heating Manager's own climate entities are listed too if a room uses one as a TR
 
 ## Repair notice: rooms without a working temperature sensor
 
-A heated room has had no working sensor for 10 minutes, on top of the [sensor timeout](sensors.md#sensor-timeout). The notice lists each room and what's happening meanwhile: it's heating on a fallback temperature, it has no temperature so can't call for heat, or the watchdog is holding its TRVs at minimum (except against frost). Check the sensor's battery, signal and integration. The notice clears by itself once the sensor works again.
+A heated room has had no working sensor for 10 minutes, on top of the [sensor timeout](sensors.md#sensor-timeout). The notice lists each room and what's happening meanwhile: it's heating on a fallback temperature or by its TRVs' own, or it has no temperature so can't call for heat (except against frost, or by the [failsafe](heating-demand.md#when-everything-is-offline)). "An unexpected error" is a bug: the rest of the house carries on, and the log has the details to report. Check the sensor's battery, signal and integration. The notice clears by itself once the sensor works again.
 
 ## Repair notice: "Heating Manager can't control some TRVs"
 
-A TRV has been unavailable, or hasn't taken its commands, for 30 minutes. Until it's back, its room may get cold while the boiler runs for it, or stay too warm. Check its battery, signal and integration. The notice clears by itself.
+For 30 minutes, a TRV has been unavailable, hasn't taken its commands, or hasn't done what it was told: it's still off, or at another setpoint. Until it's back, its room may get cold while the boiler runs for it, or stay too warm. Check its battery, signal, mode and integration. A TRV is also listed if its temperature reading is stuck, or if it's all its room has and it hasn't reported for a day. The notice clears by itself.
+
+## Repair notice: rooms that aren't getting warmer
+
+A room has been heated for 4 hours without gaining 1 °C, and is still 1.5 °C or more below its target. Check that the boiler really runs, that the TRV opens its valve (a stuck pin is common after summer) and that the radiator gets hot. In very cold weather the radiators may simply not keep up: if that's normal for the room, lower its target.
+
+## Repair notice: readings that disagree
+
+For 2 hours, a room's two sensors have been 4 °C or more apart, or its TRVs 5 °C or more colder than its sensors. One of them is wrong or in the wrong place. With two sensors the average is used, so the room may be too cold or too warm.
+
+## Repair notice: an automation follows an entity Heating Manager doesn't have
+
+An automation uses `climate.heating_manager`, but your whole-house entity has the ID shown in the notice. If that automation switches your boiler, the boiler may never come on: change the ID everywhere in it.
+
+## Repair notice: couldn't import everything from your YAML
+
+The automatic import left out the parts listed. Put them right in the zones' forms before you delete the file. The notice goes away once `heating_manager:` is removed from `configuration.yaml` and Home Assistant is restarted.
 
 ## TRVs Not Responding
 

@@ -19,7 +19,7 @@ Each zone has a weekday schedule (Monday to Friday) and a weekend schedule (Satu
 - To drop the temperature overnight, add a change with the lower temperature (e.g. 22:00 → 16 °C). A change at 00:00 starts the day at a set temperature whatever the day before ended on.
 - The order in the list doesn't matter; two changes can't share a time.
 - A schedule with no changes uses **Temperature outside schedule** (Configure → Settings) all day.
-- New zones start with 19 °C from 06:30 and the temperature outside schedule from 22:00.
+- New zones start with 19 °C from 06:30 and the temperature outside schedule (**7 °C** by default) from 22:00. For warmer nights, change the 22:00 entry, e.g. to 16 °C.
 - Times are picked with the time picker; in YAML, write them as `"07:30"` (quoted or not).
 
 **Different days.** A day can have its own schedule, e.g. a day working from home or a Sunday lie-in: open **Different days** in the zone's form (collapsed until used) and add changes to that day. A day with changes uses them instead of its weekday or weekend schedule; an empty day uses its usual one. Carry-over works the same way: the day before's last change lasts until the day's own first change, and its last change lasts into the next day. For no heating on a day, give it one change at 00:00 at the temperature outside schedule. In YAML to import, add `monday:` … `sunday:` lists of changes next to `weekday:` and `weekend:`:

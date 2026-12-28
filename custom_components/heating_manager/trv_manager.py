@@ -31,6 +31,7 @@ class TRVManager:
         needs_heating: bool,
         learn_offset: bool = True,
         allow_raise: bool = True,
+        use_offset: bool = True,
     ) -> None:
         """Set the target temperature for all TRVs in a room using intelligent control.
 
@@ -50,6 +51,7 @@ class TRVManager:
                 target_temp, room_temp, needs_heating,
                 learn_offset=learn_offset,
                 allow_raise=allow_raise,
+                use_offset=use_offset,
             )
 
     async def get_trv_offset_info(

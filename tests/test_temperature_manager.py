@@ -18,7 +18,7 @@ def zones_with(rooms: dict) -> dict:
 
 @pytest.fixture
 def tm(hass):
-    return TemperatureManager(hass)
+    return TemperatureManager(hass, sensor_timeout=timedelta(minutes=30))
 
 
 async def read(tm, room_cfg, zones=None, room_id="r"):

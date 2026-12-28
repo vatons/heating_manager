@@ -162,10 +162,11 @@ class HeatingLogic:
         if any(data.get("frost_protection") for data in rooms.values()):
             return True
 
-        # Rooms switched off by the user, or held by the watchdog, take no part in zone demand
+        # Rooms switched off by the user, held by the watchdog (nothing to go by), or that
+        # failed take no part in zone demand
         rooms = {
             room_id: data for room_id, data in rooms.items()
-            if not data.get("off") and not data.get("watchdog")
+            if not data.get("off") and not data.get("held") and not data.get("failed")
         }
 
         # A boosted room that wants heat gets it whatever the mode (an average could hide
@@ -186,7 +187,7 @@ class HeatingLogic:
             target_temps = []
 
             for room_data in rooms.values():
-                room_temp = room_data.get("temperature")
+                room_temp = room_data.get("control_temperature", room_data.get("temperature"))
                 target_temp = room_data.get("target_temperature")
 
                 if room_temp is not None and target_temp is not None:

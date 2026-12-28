@@ -12,6 +12,7 @@ CONF_TEMPERATURE_OFFSET = "temperature_offset"
 CONF_UPDATE_INTERVAL = "update_interval"
 CONF_FALLBACK_MODE = "fallback_mode"
 CONF_SENSOR_TIMEOUT = "sensor_timeout"
+CONF_FAILSAFE_MINUTES = "failsafe_minutes"
 CONF_MINIMUM_TEMP = "minimum_temp"
 CONF_FROST_PROTECTION_TEMP = "frost_protection_temp"
 CONF_HEATING_DEMAND_MODE = "heating_demand_mode"
@@ -59,7 +60,11 @@ MAX_ROOM_OFFSET = 5.0               # °C either way
 MAX_BOOST_TEMP = 30.0              # Maximum allowed boost target temperature (°C)
 MIN_BOOST_DURATION = 1             # minutes
 MAX_BOOST_DURATION = 480           # minutes
-DEFAULT_SENSOR_TIMEOUT = 30  # minutes; a sensor that hasn't reported for this long isn't used
+# Minutes; a sensor that hasn't reported for this long isn't used. Not shorter: Home Assistant
+# doesn't show that an MQTT sensor repeated the same reading, so a steady one looks silent
+DEFAULT_SENSOR_TIMEOUT = 120
+# Minutes of each hour to heat a zone with no temperature at all; 0 = off
+DEFAULT_FAILSAFE_MINUTES = 0
 DEFAULT_FALLBACK_MODE = "zone_average"
 DEFAULT_HEATING_DEMAND_MODE = "any_room"
 DEFAULT_HEATING_DEADBAND = 0.3  # degrees (°C)
@@ -89,6 +94,11 @@ TARGET_REACHED_THRESHOLD = 0.1  # °C - when target is considered "reached"
 
 # TRV setpoint calculation constants
 TRV_MIN_SETPOINT = 5.0           # °C — absolute floor for any TRV command
+# Learned TRV offsets are kept to this range (°C): beyond it, a sensor is wrong
+MIN_TRV_OFFSET = -5.0
+MAX_TRV_OFFSET = 10.0
+# At most this much (°C) is taken off a TRV's reading when it stands in for the room's sensors
+MAX_TRV_CORRECTION = 5.0
 TRV_MAINTAIN_BOOST = 0.5         # °C — added above target when room is at temperature
 TRV_DEFICIT_LARGE_THRESHOLD = 3.0   # °C — deficit above which maximum boost is applied
 TRV_DEFICIT_MEDIUM_THRESHOLD = 1.5  # °C — deficit above which proportional boost is applied

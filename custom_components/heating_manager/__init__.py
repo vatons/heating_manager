@@ -55,6 +55,7 @@ from .const import (
     CONF_TRV_OVERSHOOT_ENABLED,
     CONF_TRV_OVERSHOOT_MAX,
     CONF_TRV_OVERSHOOT_THRESHOLD,
+    CONF_FAILSAFE_MINUTES,
     CONF_SENSOR_TIMEOUT,
     CONF_UPDATE_INTERVAL,
     DOMAIN,
@@ -99,6 +100,7 @@ CONFIG_SCHEMA = vol.Schema(
                 vol.Optional(CONF_FROST_PROTECTION_TEMP): vol.Coerce(float),
                 vol.Optional(CONF_FALLBACK_MODE): cv.string,
                 vol.Optional(CONF_SENSOR_TIMEOUT): cv.positive_int,
+                vol.Optional(CONF_FAILSAFE_MINUTES): cv.positive_int,
                 vol.Optional(CONF_BOOST_DURATION): cv.positive_int,
                 vol.Optional(CONF_HEATING_DEADBAND): vol.Coerce(float),
                 vol.Optional(CONF_TRV_OVERSHOOT_ENABLED): cv.boolean,
@@ -145,7 +147,12 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     if DOMAIN in config:
         return await _async_import_yaml(hass, config[DOMAIN])
+    # The YAML has been removed, so what was wrong with it doesn't matter any more
+    ir.async_delete_issue(hass, DOMAIN, IMPORT_PROBLEMS_ISSUE)
     return True
+
+
+IMPORT_PROBLEMS_ISSUE = "yaml_import_problems"
 
 
 @callback
@@ -191,12 +198,28 @@ async def _async_import_yaml(hass: HomeAssistant, conf: dict) -> bool:
         _LOGGER.error("Heating manager config file %s is empty or not a mapping", config_file)
         return False
 
+    problems: list[str] = []
+    options = yaml_to_options(heating_config, conf, problems)
     _async_create_yaml_issue(hass, config_file)
+    if problems:
+        # Kept over restarts: the file is needed until these are put right
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            IMPORT_PROBLEMS_ISSUE,
+            is_fixable=False,
+            is_persistent=True,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=IMPORT_PROBLEMS_ISSUE,
+            translation_placeholders={
+                "config_file": config_file, "problems": "\n".join(f"- {problem}" for problem in problems),
+            },
+        )
     hass.async_create_task(
         hass.config_entries.flow.async_init(
             DOMAIN,
             context={"source": SOURCE_IMPORT},
-            data=yaml_to_options(heating_config, conf),
+            data=options,
         )
     )
     return True
@@ -351,6 +374,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatingManagerConfigEntr
         min_boiler_off_time=settings[CONF_MIN_BOILER_OFF_TIME],
         max_heating_duration=settings[CONF_MAX_HEATING_DURATION],
         sensor_timeout=settings[CONF_SENSOR_TIMEOUT],
+        failsafe_minutes=settings[CONF_FAILSAFE_MINUTES],
         ignored_entities=ignored,
         config_entry=entry,
     )

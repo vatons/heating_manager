@@ -1,4 +1,5 @@
 """Temperature management for Heating Manager."""
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from statistics import median
 import logging
@@ -71,6 +72,8 @@ class TemperatureManager:
             fallback_mode = FALLBACK_MODE_ZONE_AVERAGE
         self.fallback_mode = fallback_mode
         self.sensor_timeout = sensor_timeout
+        # How much warmer than its room a TRV reads (zone_id, room_id, trv_id); set by the coordinator
+        self.trv_offset: Callable[[str, str, str], float] = lambda zone_id, room_id, trv_id: 0.0
         self.last_sensor_values: dict[str, dict[str, Any]] = {}  # entity_id -> {value, timestamp}
         # Readings saved before the last restart, for sensors that haven't loaded yet
         self.restored_values: dict[str, dict[str, Any]] = {}
@@ -89,6 +92,29 @@ class TemperatureManager:
         if key in self._logged:
             self._logged.discard(key)
             _LOGGER.info(message, *args)
+
+    def _last_seen(self, state, last_seen_id: Any, current_time: datetime) -> tuple[datetime, str]:
+        """When a sensor last reported, by its last seen entity if it has a usable one, else
+        by Home Assistant's report time. Returns that and which was used."""
+        # Not an entity id: `last_seen: true` in an old import
+        last_seen_state = self.hass.states.get(last_seen_id) if isinstance(last_seen_id, str) else None
+        if last_seen_state and last_seen_state.state not in ("unknown", "unavailable"):
+            try:
+                # ISO format: YYYY-MM-DDTHH:MM:SS+00:00
+                last_seen = dt_util.parse_datetime(last_seen_state.state)
+            except (ValueError, TypeError) as err:
+                last_seen = None
+                self._warn_once(
+                    ("last_seen", last_seen_id), "Failed to parse last_seen from %s: %s", last_seen_id, err
+                )
+            if last_seen is not None:
+                if last_seen.tzinfo is None:
+                    # No UTC offset given: assume HA's local time zone
+                    last_seen = last_seen.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE)
+                # In the future it would keep a dead sensor fresh
+                if last_seen <= current_time + MAX_CLOCK_SKEW:
+                    return last_seen, "dedicated_sensor"
+        return state_last_reported(state), "state_last_reported"
 
     async def get_room_temperature(
         self, zone_id: str, room_id: str, room_config: dict, all_zones: dict
@@ -178,44 +204,9 @@ class TemperatureManager:
                         ("sensor", temp_sensor_id), "Sensor %s: readings are plausible again", temp_sensor_id
                     )
 
-                    # Determine last_seen timestamp
-                    # Priority: 1) last_seen sensor entity, 2) state.last_reported
-                    last_updated = None
-
-                    if last_seen_sensor_id:
-                        # Try to get last_seen from the dedicated sensor
-                        last_seen_state = self.hass.states.get(last_seen_sensor_id)
-                        if last_seen_state and last_seen_state.state not in ("unknown", "unavailable"):
-                            try:
-                                # Parse ISO format datetime: YYYY-MM-DDTHH:MM:SS+00:00
-                                last_updated = dt_util.parse_datetime(last_seen_state.state)
-                                if last_updated is not None and last_updated.tzinfo is None:
-                                    # No UTC offset given: assume HA's local time zone
-                                    last_updated = last_updated.replace(
-                                        tzinfo=dt_util.DEFAULT_TIME_ZONE
-                                    )
-                                if last_updated is not None and last_updated > current_time + MAX_CLOCK_SKEW:
-                                    # In the future it would keep a dead sensor fresh
-                                    last_updated = None
-                                sensor_info["last_seen_source"] = "dedicated_sensor"
-                                _LOGGER.debug(
-                                    "Using dedicated last_seen sensor %s for %s: %s",
-                                    last_seen_sensor_id,
-                                    temp_sensor_id,
-                                    last_updated,
-                                )
-                            except (ValueError, TypeError) as err:
-                                self._warn_once(
-                                    ("last_seen", last_seen_sensor_id),
-                                    "Failed to parse last_seen from %s: %s",
-                                    last_seen_sensor_id,
-                                    err,
-                                )
-
-                    # Fallback to the state's own report time if no dedicated sensor or parsing failed
-                    if last_updated is None:
-                        last_updated = state_last_reported(state)
-                        sensor_info["last_seen_source"] = "state_last_reported"
+                    last_updated, sensor_info["last_seen_source"] = self._last_seen(
+                        state, last_seen_sensor_id, current_time
+                    )
 
                     sensor_info["value"] = temp
                     sensor_info["last_seen"] = last_updated.isoformat()
@@ -330,8 +321,11 @@ class TemperatureManager:
             except (KeyError, TypeError, ValueError):
                 continue
 
-    def trv_temperature(self, room_config: dict) -> float | None:
-        """Average internal temperature (°C) of the room's available TRVs."""
+    def trv_temperature(
+        self, room_config: dict, zone_id: str | None = None, room_id: str | None = None
+    ) -> float | None:
+        """Average internal temperature (°C) of the room's available TRVs. Given the room,
+        less how much warmer than it each TRV has been reading: an estimate of the room's."""
         trv_temps = []
         for trv_id in room_config.get(CONF_TRVS, []):
             state = self.hass.states.get(trv_id)
@@ -339,6 +333,8 @@ class TemperatureManager:
                 continue
             value = climate_attr_celsius(self.hass, state, "current_temperature")
             if value is not None and self._validator.is_in_valid_range(value):
+                if zone_id is not None and room_id is not None:
+                    value -= self.trv_offset(zone_id, room_id, trv_id)
                 trv_temps.append(value)
         return sum(trv_temps) / len(trv_temps) if trv_temps else None
 
@@ -365,7 +361,7 @@ class TemperatureManager:
         it could never call for heat.
         """
         if prefer_trv or self.fallback_mode == FALLBACK_MODE_TRV:
-            trv_temp = self.trv_temperature(room_config)
+            trv_temp = self.trv_temperature(room_config, zone_id, room_id)
             if trv_temp is not None:
                 metadata["source"] = "trv"
                 return trv_temp, metadata
@@ -402,7 +398,7 @@ class TemperatureManager:
                 "Zone %s / room %s: no temperature sensor in the zone has a fresh reading",
                 zone_id, room_id,
             )
-        if zone_temp is None and (trv_temp := self.trv_temperature(room_config)) is not None:
+        if zone_temp is None and (trv_temp := self.trv_temperature(room_config, zone_id, room_id)) is not None:
             metadata["source"] = "trv"
             return trv_temp, metadata
         metadata["source"] = "zone_average"
@@ -427,9 +423,9 @@ class TemperatureManager:
             for sensor_config in sensors:
                 # Support both old format (string) and new format (dict)
                 if isinstance(sensor_config, str):
-                    temp_sensor_id = sensor_config
+                    temp_sensor_id, last_seen_id = sensor_config, None
                 elif isinstance(sensor_config, dict):
-                    temp_sensor_id = sensor_config.get("temperature")
+                    temp_sensor_id, last_seen_id = sensor_config.get("temperature"), sensor_config.get("last_seen")
                 else:
                     continue
 
@@ -441,7 +437,7 @@ class TemperatureManager:
                     try:
                         temp = sensor_celsius(state)
                         if (
-                            current_time - state_last_reported(state) < self.sensor_timeout
+                            current_time - self._last_seen(state, last_seen_id, current_time)[0] < self.sensor_timeout
                             # Not a faulty sensor's -127 °C, which would call for heat
                             and self._validator.is_in_valid_range(temp)
                         ):

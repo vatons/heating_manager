@@ -21,10 +21,12 @@ Requires Home Assistant 2025.7 or later.
 ## Get started
 
 1. Go to **Settings → Devices & services → Add integration** and choose **Heating Manager**.
-2. Name your first zone: an area served by one boiler or heating circuit, e.g. "Downstairs". It starts at 19 °C from 06:30 to 22:00.
+2. Name your first zone: an area served by one boiler or heating circuit, e.g. "Downstairs". It starts at 19 °C from 06:30 and drops to **7 °C at 22:00**; change that in step 3 if you want warmer nights.
 3. Click the zone's **⚙** and add its rooms, each with its TRVs and temperature sensors. The next page is the schedule.
-4. Add an automation to [switch your boiler](docs/heating-demand.md#controlling-the-boiler) when `climate.heating_manager` calls for heat. Heating Manager controls TRVs itself, but not the boiler.
-5. Optional: under **Configure → Settings**, check the frost protection temperature and the minimum boiler on and off times.
+4. Add an automation to [switch your boiler](docs/heating-demand.md#controlling-the-boiler) when the whole-house entity (usually `climate.heating_manager`; check yours) calls for heat. Heating Manager controls TRVs itself, but not the boiler.
+5. Optional: under **Configure → Settings**, check the frost protection temperature, the minimum boiler on and off times, and the [failsafe](docs/heating-demand.md#when-everything-is-offline) for when every device is offline.
+
+Software can stop: have a hard-wired frost thermostat, or a boiler with its own frost protection, as well.
 
 Upgrading from a YAML setup? It's [imported automatically](docs/setup.md#migrating-from-yaml).
 
