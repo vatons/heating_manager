@@ -8,6 +8,7 @@ are converted at the boundaries:
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from homeassistant.const import UnitOfTemperature
@@ -56,6 +57,8 @@ def climate_attr_celsius(hass: HomeAssistant, state: State | None, attribute: st
     if value is None:
         return None
     try:
-        return to_celsius(float(value), system_unit(hass))
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    # A TRV reporting NaN would otherwise poison every sum it's used in
+    return to_celsius(number, system_unit(hass)) if math.isfinite(number) else None

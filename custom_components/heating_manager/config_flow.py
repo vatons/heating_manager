@@ -55,13 +55,17 @@ from .entry_data import (
     OPT_SETTINGS,
     OPT_ZONES,
     SETTINGS_BY_KEY,
+    clean_sensor,
+    setting_problem,
     SUBENTRY_ZONE,
     SettingSpec,
     all_room_ids,
     coerce_setting,
     dedupe_trvs,
     default_settings,
+    drop_own_entities,
     entry_to_runtime,
+    is_own_entity,
     match_room_ids,
     room_label_for,
     schedule_overlaps,
@@ -92,7 +96,7 @@ SETTINGS_SECTIONS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     ("temperatures", ("minimum_temp", "frost_protection_temp"), False),
     ("heating_demand", ("heating_demand_mode", "heating_deadband"), False),
     ("boiler", ("min_boiler_on_time", "min_boiler_off_time", "max_heating_duration"), False),
-    ("sensors", ("fallback_mode", "outdoor_temperature"), False),
+    ("sensors", ("fallback_mode", "sensor_timeout", "failsafe_minutes", "outdoor_temperature"), False),
     ("boost", ("boost_duration",), False),
     ("trv_control", (
         "trv_overshoot_enabled", "trv_overshoot_max", "trv_overshoot_threshold",
@@ -356,7 +360,7 @@ def _zone_form_values(data: dict) -> dict:
             CONF_LAST_SEEN: [
                 {"temperature": sensor["temperature"], CONF_LAST_SEEN: sensor[CONF_LAST_SEEN]}
                 for room in rooms
-                for sensor in room.get(CONF_SENSORS) or []
+                for sensor in map(clean_sensor, room.get(CONF_SENSORS) or [])
                 if sensor.get(CONF_LAST_SEEN)
             ],
         },
@@ -445,7 +449,7 @@ class ZoneSubentryFlow(ConfigSubentryFlow):
         entry = self._get_entry()
         other_zones = [sub for sub in _subentries(entry, SUBENTRY_ZONE) if sub.data.get(CONF_ZONE_ID) != zone_id]
         errors: dict[str, str] = {}
-        placeholders = {"duplicate": "", "room": "", "trv_conflict": ""}
+        placeholders = {"duplicate": "", "room": "", "trv_conflict": "", "own_entities": ""}
 
         name = user_input.get(CONF_NAME, "").strip()
         if not name:
@@ -483,6 +487,13 @@ class ZoneSubentryFlow(ConfigSubentryFlow):
             if conflicts:
                 errors["base"] = "trv_in_use"
                 placeholders["trv_conflict"] = ", ".join(conflicts)
+
+        heat_source = (user_input.get(CONF_ADVANCED) or {}).get(CONF_HEAT_SOURCE)
+        if "base" not in errors:
+            used = [e for room in rooms for key in (CONF_TRVS, CONF_SENSORS) for e in room.get(key) or []]
+            if own := [e for e in dict.fromkeys([*used, heat_source]) if is_own_entity(self.hass, e)]:
+                errors["base"] = "own_entity"
+                placeholders["own_entities"] = ", ".join(own)
 
         weekday_in = user_input.get(CONF_WEEKDAY) or {}
         weekend_in = user_input.get(CONF_WEEKEND) or {}
@@ -530,7 +541,7 @@ class ZoneSubentryFlow(ConfigSubentryFlow):
         }
         if user_input.get(CONF_HEATING_DEMAND_MODE) in HEATING_DEMAND_MODES:
             data[CONF_HEATING_DEMAND_MODE] = user_input[CONF_HEATING_DEMAND_MODE]
-        if heat_source := (user_input.get(CONF_ADVANCED) or {}).get(CONF_HEAT_SOURCE):
+        if heat_source:
             data[CONF_HEAT_SOURCE] = heat_source
         if user_input.get(CONF_MONITORING_ONLY):
             data[CONF_MONITORING_ONLY] = True
@@ -554,7 +565,7 @@ class ZoneSubentryFlow(ConfigSubentryFlow):
         """Page 1. Checked with the stored (or default) schedule; on to the schedule page."""
         values = _zone_form_values(self._stored())
         errors: dict[str, str] = {}
-        placeholders = {"duplicate": "", "room": "", "trv_conflict": ""}
+        placeholders = {"duplicate": "", "room": "", "trv_conflict": "", "own_entities": ""}
         if user_input is not None:
             schedule_values = {key: values[key] for key in SCHEDULE_SECTIONS}
             zone_id, old_rooms = self._zone_id_and_rooms(user_input.get(CONF_NAME, ""))
@@ -583,7 +594,7 @@ class ZoneSubentryFlow(ConfigSubentryFlow):
         stored = self._stored()
         values = _zone_form_values(stored)
         errors: dict[str, str] = {}
-        placeholders = {"duplicate": "", "room": "", "trv_conflict": ""}
+        placeholders = {"duplicate": "", "room": "", "trv_conflict": "", "own_entities": ""}
         if user_input is not None:
             zone_id, old_rooms = self._zone_id_and_rooms(self._zone_input.get(CONF_NAME, ""))
             data, errors, placeholders = self._validate({**self._zone_input, **user_input}, zone_id, old_rooms)
@@ -668,7 +679,7 @@ class HeatingManagerOptionsFlow(OptionsFlow):
                 content = yaml.safe_load(file)
         except FileNotFoundError:
             return None, "file_not_found", full_path
-        except (OSError, yaml.YAMLError):
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
             return None, "invalid_yaml", full_path
         if not isinstance(content, dict):
             return None, "invalid_yaml", full_path
@@ -690,7 +701,12 @@ class HeatingManagerOptionsFlow(OptionsFlow):
             if error:
                 errors["base"] = error
             else:
-                imported = yaml_to_options(content)
+                problems: list[str] = []
+                imported = yaml_to_options(content, problems=problems)
+                problems += [
+                    f"{own} is Heating Manager's own, so it isn't used"
+                    for own in drop_own_entities(self.hass, imported[OPT_ZONES])
+                ]
                 if not imported[OPT_ZONES]:
                     errors["base"] = "no_zones"
                     placeholders["keys"] = ", ".join(map(str, content)) or "(none)"
@@ -699,11 +715,14 @@ class HeatingManagerOptionsFlow(OptionsFlow):
                         key: value
                         for key, value in imported[OPT_SETTINGS].items()
                         if key in content and key in SETTINGS_BY_KEY
+                        # Out of range or the like: listed as a problem; leave it as it is
+                        and not setting_problem(SETTINGS_BY_KEY[key], content[key])
                     } if user_input.get(CONF_IMPORT_SETTINGS) else {}
                     self._pending_import = {
                         OPT_ZONES: imported[OPT_ZONES],
                         OPT_SETTINGS: settings,
                         CONF_PATH: full_path,
+                        "problems": problems,
                     }
                     return await self.async_step_import_yaml_confirm()
         return self.async_show_form(
@@ -745,6 +764,10 @@ class HeatingManagerOptionsFlow(OptionsFlow):
         merged.update(copy.deepcopy(pending[OPT_ZONES]))
         duplicates = dedupe_trvs(merged)
         warning_blocks = []
+        if pending["problems"]:
+            warning_blocks.append(
+                "Not imported as written:\n" + "\n".join(f"- {problem}" for problem in pending["problems"])
+            )
         if duplicates:
             warning_blocks.append(
                 "TRVs in more than one room (each will only control the first):\n"

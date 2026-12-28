@@ -42,9 +42,9 @@ The system intelligently adjusts the boost based on how far the room is from tar
 |-------------|-------------|----------------------|
 | > 3°C (very cold) | Maximum (5°C) | Room 16°C → TRV 31°C* |
 | 1.5-3°C (cold) | Proportional (deficit × 1.5) | Room 18°C → TRV 29°C* |
-| 0.5-1.5°C (approaching) | Moderate (1.5°C) | Room 19°C → TRV 27°C* |
-| < 0.5°C (nearly there) | Minimal (0.5°C) | Room 19.7°C → TRV 26°C* |
-| At target | Maintain (0.5°C) | Room 20°C → TRV 26°C* |
+| 0.5-1.5°C (approaching) | Moderate (1.5°C) | Room 19°C → TRV 27.5°C* |
+| < 0.5°C (nearly there) | Minimal (0.5°C) | Room 19.7°C → TRV 26.5°C* |
+| At target | Maintain (0.5°C) | Room 20°C → TRV 26.5°C* |
 
 *Assuming 6°C learned offset. Actual values depend on your TRV and radiator configuration.
 

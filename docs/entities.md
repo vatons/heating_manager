@@ -9,7 +9,7 @@ Every entity, preset, action and attribute.
 Entity IDs are based on names. Installs migrated from YAML keep their existing entity IDs.
 
 **Global:**
-- `climate.heating_manager` - Global climate entity showing combined heating demand across all zones
+- `climate.heating_manager` (another ID on some installations that began with YAML) - Global climate entity showing combined heating demand across all zones
 
 **Per Zone:**
 - `climate.<zone name>` (e.g. `climate.downstairs`) - Zone climate entity with manual temperature adjustment and heating demand status
@@ -24,8 +24,8 @@ Entity IDs are based on names. Installs migrated from YAML keep their existing e
   - **Heating Status**:
     - `needs_heating` - Boolean indicating if heating is required
     - `away_mode` - Current away mode status
-    - `watchdog` - `sensors_stale` or `sensor_stuck` while the [watchdog](heating-demand.md#boiler-protection) holds the room
-    - `frost_protection` - The room is switched off, but being heated to keep it from freezing
+    - `watchdog` - `sensors_stale` or `sensor_stuck` while the [watchdog](heating-demand.md#boiler-protection) doubts the room's sensors, and heats it by its TRVs' own temperature
+    - `frost_protection` - The room is being heated to keep it from [freezing](heating-demand.md#frost-protection)
   - **Boost** (grouped object):
     - `boost.temperature` - Boost target temperature (null if not active)
     - `boost.end_time` - When boost will end (ISO format)
@@ -61,7 +61,7 @@ A room with no override of its own shows its zone's: the zone's `manual` or `ski
 
 A room's climate entity can be switched **Off** (zones and the whole house can't). Its TRVs are then held at the temperature outside schedule and it doesn't call for heat, whatever the schedule says.
 
-The exception is frost: if an off room falls below the **frost protection temperature** (**Configure → Settings → Temperatures**, 7 °C by default), it's heated back up to it. This calls for heat even in `zone_average` mode. Meanwhile the room still shows as off, with `hvac_action: heating` and `frost_protection: true`. A room with no working temperature sensor or TRV can't be protected this way.
+The exception is frost: if an off room falls below the **frost protection temperature** (**Configure → Settings → Temperatures**, 7 °C by default), it's heated back up to it. See [Frost protection](heating-demand.md#frost-protection). Meanwhile the room still shows as off, with `hvac_action: heating` and `frost_protection: true`. A room with no working temperature sensor or TRV can't be protected this way.
 
 ## Boost
 

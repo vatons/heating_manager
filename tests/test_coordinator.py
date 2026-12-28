@@ -6,6 +6,7 @@ import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
+from custom_components.heating_manager.coordinator import HELD_SETBACK_TEMP
 from custom_components.heating_manager.const import DEFAULT_MAX_HEATING_DURATION, STORAGE_KEY
 
 from .conftest import (
@@ -364,8 +365,9 @@ async def test_watchdog_holds_a_room_with_a_stuck_sensor(hass, basic, _frozen):
     await coordinator.set_boost("zone_1", "room", temperature=22.0, duration=480)
     await run_stuck(hass, coordinator, _frozen, DEFAULT_MAX_HEATING_DURATION + 5)
     assert room_data(coordinator)["watchdog"] == "sensor_stuck"
-    assert trv.target_temperature == coordinator.minimum_temp
+    # Its TRV's reading hasn't changed either, so there's nothing to heat by
     await refresh(coordinator)
+    assert trv.target_temperature == HELD_SETBACK_TEMP
     assert room_data(coordinator)["needs_heating"] is False
     assert coordinator.data["zone_1"]["heating_demand"] is False
     assert coordinator.boost_manager.boost_state != {}              # overrides kept
@@ -375,7 +377,7 @@ async def test_watchdog_holds_a_room_with_a_stuck_sensor(hass, basic, _frozen):
     await refresh(coordinator)
     assert room_data(coordinator)["watchdog"] is None
     assert room_data(coordinator)["needs_heating"] is True
-    assert trv.target_temperature > coordinator.minimum_temp
+    assert trv.target_temperature > HELD_SETBACK_TEMP
 
 
 async def test_watchdog_waits_for_its_time_limit(hass, basic, _frozen):
@@ -404,7 +406,7 @@ async def test_watchdog_time_limit_is_a_setting(hass, add_trvs, make_coordinator
 
 async def test_watchdog_holds_a_room_with_stale_sensors(hass, add_trvs, make_coordinator, _frozen):
     """The lounge's sensor stops reporting; it heats on the zone average (the cold hall)
-    until the watchdog holds it. The hall, with a working sensor, keeps heating."""
+    until the watchdog stops that (its TRV's reading is no use either). The hall, with a working sensor, keeps heating."""
     trvs = await add_trvs(FakeTRV("lounge_trv", current_temperature=17.0), FakeTRV("hall_trv", current_temperature=17.0))
     coordinator = make_coordinator(make_config({"zone_1": {"schedule": ALL_DAY_19, "rooms": {
         "lounge": make_room("Lounge", ["climate.lounge_trv"], ["sensor.lounge"]),
@@ -418,7 +420,8 @@ async def test_watchdog_holds_a_room_with_stale_sensors(hass, add_trvs, make_coo
     lounge = room_data(coordinator, "lounge")
     assert lounge["temperature_source"] == "zone_average"
     assert lounge["watchdog"] == "sensors_stale"
-    assert trvs["climate.lounge_trv"].target_temperature == coordinator.minimum_temp
+    await refresh(coordinator)
+    assert trvs["climate.lounge_trv"].target_temperature == HELD_SETBACK_TEMP
     assert room_data(coordinator, "hall")["watchdog"] is None
     assert trvs["climate.hall_trv"].target_temperature > coordinator.minimum_temp
 
@@ -434,8 +437,9 @@ async def test_watchdog_survives_failing_trv(hass, add_trvs, make_coordinator, _
     coordinator = make_coordinator(single_room_config(trvs=(TRV, "climate.bad_trv")))
     trvs["climate.bad_trv"].fail_with = HomeAssistantError("zigbee timeout")
     await run_stuck(hass, coordinator, _frozen, DEFAULT_MAX_HEATING_DURATION + 5)
+    await refresh(coordinator)
     assert coordinator.last_update_success
-    assert trvs[TRV].target_temperature == coordinator.minimum_temp
+    assert trvs[TRV].target_temperature == HELD_SETBACK_TEMP
 
 
 # ---------------------------------------------------------------------------

@@ -492,9 +492,20 @@ async def test_rename_room_keeps_its_entity(hass, entry):
     assert device(hass, entry, "room_lounge").name == "Downstairs Living room"
 
 
-async def test_rename_and_change_devices_keeps_entity_by_position(hass, entry):
-    await edit_zone(hass, entry, rooms=[room("Living room", ["climate.study_trv"], ["sensor.study"])])
+async def test_rename_and_change_one_device_keeps_entity_by_position(hass, entry):
+    await edit_zone(hass, entry, rooms=[room("Living room", ["climate.lounge_trv"], ["sensor.study"])])
     assert set(rooms(entry)) == {"lounge"}
+
+
+async def test_a_different_room_in_an_old_ones_place_starts_afresh(hass, entry):
+    """New name and new devices: it mustn't be switched off because the old room was."""
+    await entry.runtime_data.set_room_off("downstairs", "lounge", True)
+    await edit_zone(hass, entry, rooms=[room("Nursery", ["climate.study_trv"], ["sensor.study"])])
+    assert set(rooms(entry)) == {"nursery"}
+    assert hass.states.get("climate.downstairs_nursery").state == "heat"
+    # Nor is a room that's deleted and later added again
+    await edit_zone(hass, entry, rooms=[LOUNGE])
+    assert hass.states.get("climate.downstairs_lounge").state == "heat"
 
 
 async def test_reorder_rooms_keeps_ids(hass, entry):
@@ -1060,7 +1071,10 @@ async def test_import_yaml_into_empty_entry(hass, env, config_file):
     assert "Downstairs: 2 room(s), 3 schedule period(s)" in zones_text
     assert "replaces" not in zones_text
     assert result["description_placeholders"]["settings"] == "2"     # minimum_temp, heating_demand_mode
-    assert result["description_placeholders"]["warnings"] == ""
+    # The file's one entry without a valid time is pointed out
+    warnings = result["description_placeholders"]["warnings"]
+    assert warnings.startswith("Not imported as written:") and warnings.count("\n- ") == 1
+    assert "no valid time" in warnings
 
     await confirm_import(hass, flow_id)
     assert set(zones(empty)) == {"downstairs"}
@@ -1071,6 +1085,17 @@ async def test_import_yaml_into_empty_entry(hass, env, config_file):
     assert settings["boost_duration"] == default_settings()["boost_duration"]
     assert hass.states.get("climate.downstairs_lounge") is not None
     assert hass.states.get("climate.downstairs_study") is not None
+
+
+async def test_import_yaml_leaves_a_setting_alone_if_the_files_is_wrong(hass, env, config_file):
+    options = new_options()
+    entry = await setup_entry(hass, entry_from_options({**options, "settings": {**options["settings"], "minimum_temp": 12.0}}))
+    config_file("hm_import_test.yaml", "minimum_temp: 45\nfrost_protection_temp: 9\n" + LEGACY_YAML.replace("minimum_temp:", "x:"))
+    flow_id, result = await start_import(hass, entry, "hm_import_test.yaml")
+    assert "minimum_temp: 45" in result["description_placeholders"]["warnings"]
+    await confirm_import(hass, flow_id)
+    settings = entry.options["settings"]
+    assert (settings["minimum_temp"], settings["frost_protection_temp"]) == (12.0, 9.0)
 
 
 async def test_import_yaml_replaces_zone_and_keeps_others(hass, entry, config_file):

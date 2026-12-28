@@ -253,6 +253,7 @@ async def make_coordinator(hass: HomeAssistant):
             analytics_enabled=True,
             analytics_min_samples=DEFAULT_ANALYTICS_MIN_SAMPLES,
             derivative_smoothing=DEFAULT_DERIVATIVE_SMOOTHING,
+            sensor_timeout=30,
         )
         kwargs.update(overrides)
         coordinator = HeatingManagerCoordinator(hass, config, **kwargs)

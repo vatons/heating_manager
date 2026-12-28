@@ -226,7 +226,7 @@ async def test_freezing_off_room_is_not_averaged_away(hass, add_trvs, make_coord
 
 async def test_off_room_shows_heating_while_protected(hass, add_trvs, freezer):
     freezer.move_to(local_dt(hour=12))
-    await add_trvs(FakeTRV("room_trv", current_temperature=3.0))
+    await add_trvs(FakeTRV("room_trv", current_temperature=12.0))
     set_temp(hass, SENSOR, 12.0)
     entry = entry_from_options({"zones": single_room_config(sensors=({"temperature": SENSOR},))["zones"]})
     entry.add_to_hass(hass)

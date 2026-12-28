@@ -1,6 +1,7 @@
 """Climate platform for Heating Manager."""
 from __future__ import annotations
 
+import functools
 import logging
 from typing import Any
 
@@ -30,7 +31,9 @@ from .const import (
     ATTR_BOOST_DURATION,
     ATTR_BOOST_TEMP,
     DOMAIN,
+    MAX_BOOST_DURATION,
     MAX_BOOST_TEMP,
+    MIN_BOOST_DURATION,
     SERVICE_CLEAR_BOOST,
     SERVICE_SET_BOOST,
     SERVICE_SKIP_TO_NEXT,
@@ -77,7 +80,9 @@ async def async_setup_entry(
     platform.async_register_entity_service(
         SERVICE_SET_BOOST,
         {
-            vol.Optional(ATTR_BOOST_DURATION): cv.positive_int,
+            vol.Optional(ATTR_BOOST_DURATION): vol.All(
+                vol.Coerce(int), vol.Range(min=MIN_BOOST_DURATION, max=MAX_BOOST_DURATION)
+            ),
             # In Home Assistant's unit system (°C or °F); range-checked after conversion
             vol.Optional(ATTR_BOOST_TEMP): vol.Coerce(float),
         },
@@ -235,6 +240,19 @@ def _room_override(zone_data: dict, room_data: dict) -> dict[str, Any]:
     return {**_public_override(None), "from_zone": False}
 
 
+# Details that change at every update. Kept out of the database: they'd add tens of MB a day.
+UNRECORDED_ATTRIBUTES = frozenset({"boost", "heating_analytics", "schedule", "sensors", "trv_control"})
+
+
+def _one_change(method):
+    """Treat everything an action changes as one change (see batch_changes)."""
+    @functools.wraps(method)
+    async def wrapper(self, *args, **kwargs):
+        async with self.coordinator.batch_changes():
+            return await method(self, *args, **kwargs)
+    return wrapper
+
+
 async def _async_boost_rooms(
     coordinator: HeatingManagerCoordinator,
     zone_ids: list[str],
@@ -264,6 +282,8 @@ async def _async_clear_boost_rooms(coordinator: HeatingManagerCoordinator, zone_
 
 class RoomClimate(CoordinatorEntity, ClimateEntity):
     """Climate entity representing a heating room."""
+
+    _unrecorded_attributes = UNRECORDED_ATTRIBUTES
 
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes = [HVACMode.HEAT, HVACMode.OFF]
@@ -400,9 +420,10 @@ class RoomClimate(CoordinatorEntity, ClimateEntity):
             "needs_heating": room_data.get("needs_heating", False),
             # Wants heat and the zone's heat source is on (what the heating rate learns from)
             "heated": room_data.get("heated", False),
-            # Held at minimum by the watchdog: sensors_stale or sensor_stuck
+            # Its sensor is faulty, so it's heated by its TRVs' own temperature: sensors_stale
+            # or sensor_stuck
             "watchdog": room_data.get("watchdog"),
-            # Switched off, but being heated to the frost protection temperature
+            # Being heated because it's close to freezing
             "frost_protection": room_data.get("frost_protection", False),
             "away_mode": self.coordinator.away_mode,
 
@@ -515,6 +536,7 @@ class RoomClimate(CoordinatorEntity, ClimateEntity):
         )
         self.async_write_ha_state()
 
+    @_one_change
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set new target temperature.
 
@@ -568,6 +590,7 @@ class RoomClimate(CoordinatorEntity, ClimateEntity):
         else:
             await self.coordinator.set_manual_room_temperature(self._zone_id, self._room_id, temperature)
 
+    @_one_change
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Set new preset mode."""
         if preset_mode == "away":
@@ -596,6 +619,7 @@ class RoomClimate(CoordinatorEntity, ClimateEntity):
             await self.coordinator.follow_schedule(self._zone_id, self._room_id)
         # Coordinator refresh triggered by the above calls will update state
 
+    @_one_change
     async def async_set_boost_service(
         self, duration: int | None = None, temperature: float | None = None
     ) -> None:
@@ -604,10 +628,12 @@ class RoomClimate(CoordinatorEntity, ClimateEntity):
             self._zone_id, self._room_id, duration, _boost_temperature(self.hass, temperature)
         )
 
+    @_one_change
     async def async_clear_boost_service(self) -> None:
         """Service call to clear boost for this room."""
         await self.coordinator.clear_boost(self._zone_id, self._room_id)
 
+    @_one_change
     async def async_skip_to_next_service(self) -> None:
         """Service call: go to the room's next scheduled temperature now."""
         await self.coordinator.skip_to_next(self._zone_id, self._room_id)
@@ -620,6 +646,8 @@ class RoomClimate(CoordinatorEntity, ClimateEntity):
 
 class ZoneClimate(CoordinatorEntity, ClimateEntity):
     """Climate entity representing a zone's heating demand with temperature control."""
+
+    _unrecorded_attributes = UNRECORDED_ATTRIBUTES
 
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes = [HVACMode.HEAT]
@@ -772,6 +800,8 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
             "heating_demand": zone_data.get("heating_demand", False),
             "heating_demand_requested": zone_data.get("heating_demand_requested", False),
             "demand_hold": zone_data.get("demand_hold"),
+            # Heating for part of each hour because nothing in the zone has a temperature
+            "failsafe": zone_data.get("failsafe", False),
             # Whether the heat source is heating: from the zone's heat source entity if
             # set and known ("heat_source"), else from its own call for heat ("zone_demand")
             "heat_source": zone_data.get("heat_source"),
@@ -818,6 +848,7 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
 
         return attrs
 
+    @_one_change
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set new target temperature as a manual zone override.
 
@@ -844,6 +875,7 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
         else:
             await self.coordinator.set_manual_zone_temperature(self._zone_id, temperature)
 
+    @_one_change
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Set new preset mode for the zone."""
         if preset_mode == "away":
@@ -876,6 +908,7 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
                 await self.coordinator.clear_manual_room_temperature(self._zone_id, room_id)
             await self.coordinator.clear_manual_zone_temperature(self._zone_id)
 
+    @_one_change
     async def async_set_boost_service(
         self, duration: int | None = None, temperature: float | None = None
     ) -> None:
@@ -885,10 +918,12 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
             duration, _boost_temperature(self.hass, temperature),
         )
 
+    @_one_change
     async def async_clear_boost_service(self) -> None:
         """Service call to end the boost in every room in this zone."""
         await _async_clear_boost_rooms(self.coordinator, [self._zone_id])
 
+    @_one_change
     async def async_skip_to_next_service(self) -> None:
         """Service call: go to the zone's next scheduled temperature now."""
         await self.coordinator.skip_to_next(self._zone_id)
@@ -901,6 +936,8 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
 
 class GlobalClimate(CoordinatorEntity, ClimateEntity):
     """Climate entity representing global heating demand across all zones with temperature control."""
+
+    _unrecorded_attributes = UNRECORDED_ATTRIBUTES
 
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes = [HVACMode.HEAT]
@@ -1116,6 +1153,7 @@ class GlobalClimate(CoordinatorEntity, ClimateEntity):
 
         return attrs
 
+    @_one_change
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set new target temperature as a manual zone override across all zones.
 
@@ -1143,6 +1181,7 @@ class GlobalClimate(CoordinatorEntity, ClimateEntity):
             else:
                 await self.coordinator.set_manual_zone_temperature(zone_id, temperature)
 
+    @_one_change
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Set new preset mode for all zones."""
         if preset_mode == "away":
@@ -1167,6 +1206,7 @@ class GlobalClimate(CoordinatorEntity, ClimateEntity):
                     await self.coordinator.clear_manual_room_temperature(zone_id, room_id)
                 await self.coordinator.clear_manual_zone_temperature(zone_id)
 
+    @_one_change
     async def async_set_boost_service(
         self, duration: int | None = None, temperature: float | None = None
     ) -> None:
@@ -1176,10 +1216,12 @@ class GlobalClimate(CoordinatorEntity, ClimateEntity):
             duration, _boost_temperature(self.hass, temperature),
         )
 
+    @_one_change
     async def async_clear_boost_service(self) -> None:
         """Service call to end every room's boost."""
         await _async_clear_boost_rooms(self.coordinator, list(self.coordinator.config.get("zones", {})))
 
+    @_one_change
     async def async_skip_to_next_service(self) -> None:
         """Service call: every zone goes to its next scheduled temperature now."""
         await self._skip_all_zones()

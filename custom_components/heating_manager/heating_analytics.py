@@ -43,6 +43,7 @@ from typing import Any
 from homeassistant.util import dt as dt_util
 
 from .models import HeatingAnalyticsData
+from .stored_state import as_dict
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -178,6 +179,12 @@ class _Stretch:
         return not self.heated and self.after_heat and not self.settled
 
 
+# Longer estimates (minutes) aren't given
+MAX_ETA_MINUTES = 7 * 24 * 60
+# More than this many stretches can't be right (and wouldn't fit in the saved file)
+MAX_COUNT = 1_000_000
+
+
 @dataclass
 class _Room:
     """What's learned for one room."""
@@ -220,7 +227,9 @@ class _Room:
             value = data.get(key)
             if value is None:
                 continue
-            setattr(room, key, int(value) if key.endswith("stretches") else float(value))
+            if not math.isfinite(value):
+                raise ValueError(f"{key} is {value}")
+            setattr(room, key, int(min(value, MAX_COUNT)) if key.endswith("stretches") else float(value))
         if (last_heated_at := data.get("last_heated_at")) is not None:
             room.last_heated_at = dt_util.parse_datetime(last_heated_at)
         return room
@@ -574,6 +583,22 @@ class HeatingAnalytics:
         """(minutes, confidence, status) to reach target: warming if the room wants heat,
         else cooling. Status says why there's no estimate: still_warming (radiators still
         giving heat after heating), not_cooling (warming from something else)."""
+        minutes, confidence, status = self._estimate(
+            room, stretch, current, target, needs_heating, outdoor, heating_rate, warm_up,
+            cooling_rate, heat_loss, rate_so_far, heating_stretches,
+        )
+        if minutes is not None and minutes > MAX_ETA_MINUTES:
+            # A rate of almost nothing: no useful estimate, and possibly not even a valid date
+            return None, 0.0, None
+        return (None if minutes is None else round(minutes)), confidence, status
+
+    def _estimate(
+        self, room: _Room, stretch: _Stretch | None, current: float, target: float,
+        needs_heating: bool, outdoor: float | None,
+        heating_rate: float | None, warm_up: float | None,
+        cooling_rate: float | None, heat_loss: float | None,
+        rate_so_far: float | None, heating_stretches: int | None,
+    ) -> tuple[float | None, float, str | None]:
         if needs_heating and current < target:
             if heating_rate is None or heating_rate < 0.05:
                 return None, 0.0, None
@@ -587,19 +612,19 @@ class HeatingAnalytics:
                     remaining_warm_up = max(0.0, remaining_warm_up - elapsed)
             hours = (target - current) / heating_rate
             stretches = room.heating_stretches if heating_stretches is None else heating_stretches
-            return round(remaining_warm_up + hours * 60), self._confidence(stretches, hours), "warming"
+            return remaining_warm_up + hours * 60, self._confidence(stretches, hours), "warming"
         if not needs_heating and current > target:
             if stretch is not None and stretch.in_overrun:
                 return None, 0.0, "still_warming"
             if rate_so_far is not None and rate_so_far > STABLE_RATE:
                 return None, 0.0, "not_cooling"
-            if heat_loss is not None and outdoor is not None and target - outdoor > 0.5:
+            if heat_loss is not None and heat_loss > 0 and outdoor is not None and target - outdoor > 0.5:
                 # Cooling slows as the room nears the outside temperature
                 hours = math.log((current - outdoor) / (target - outdoor)) / heat_loss
-                return round(hours * 60), self._confidence(room.heat_loss_stretches, hours), "cooling"
+                return hours * 60, self._confidence(room.heat_loss_stretches, hours), "cooling"
             if cooling_rate is not None and cooling_rate < -0.05:
                 hours = (current - target) / -cooling_rate
-                return round(hours * 60), self._confidence(room.cooling_stretches, hours), "cooling"
+                return hours * 60, self._confidence(room.cooling_stretches, hours), "cooling"
         return None, 0.0, None
 
     def _confidence(self, stretches: int, hours: float) -> float:
@@ -627,8 +652,8 @@ class HeatingAnalytics:
             if stored:
                 _LOGGER.info("Heating analytics start afresh: older data isn't compatible")
             return
-        for zone_id, rooms in (stored.get("rooms") or {}).items():
-            for room_id, data in (rooms or {}).items():
+        for zone_id, rooms in as_dict(stored.get("rooms")).items():
+            for room_id, data in as_dict(rooms).items():
                 try:
                     self.rooms.setdefault(zone_id, {})[room_id] = _Room.from_dict(data)
                 except (TypeError, ValueError, AttributeError) as err:
@@ -655,7 +680,7 @@ class HeatingAnalytics:
         columns = stored.get("columns")
         if not isinstance(columns, list):
             return
-        for zone_id, rooms in (stored.get("rooms") or {}).items():
+        for zone_id, rooms in as_dict(stored.get("rooms")).items():
             if not isinstance(rooms, dict):
                 continue
             for room_id, lines in rooms.items():

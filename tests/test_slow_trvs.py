@@ -189,3 +189,12 @@ async def test_impossible_reading_doesnt_reach_other_rooms(hass, add_trvs, make_
     zone = coordinator.data["zone_1"]
     assert [room["temperature"] for room in zone["rooms"].values()] == [21.0, 21.0]
     assert zone["heating_demand"] is False
+
+
+async def test_a_trv_known_to_be_slow_isnt_waited_for(house):
+    """It would use up the time meant for the others at every update."""
+    coordinator, _, delays, _, update = house
+    delays["a"] = None
+    assert await update() >= 0.35
+    await asyncio.sleep(1.1)                    # given up on, so it's sent again
+    assert await update() < 0.2

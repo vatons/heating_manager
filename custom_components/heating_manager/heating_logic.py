@@ -1,16 +1,21 @@
 """Heating logic calculations for Heating Manager."""
 import logging
+from typing import Any
 
 from .const import (
     HEATING_DEMAND_MODE_ZONE_AVERAGE,
     MINIMAL_DEADBAND,
     TARGET_REACHED_THRESHOLD,
 )
+from .stored_state import as_dict, as_number, clean_rooms
 
 _LOGGER = logging.getLogger(__name__)
 
 # An average of sensors can come out a hair under the target it equals
 _FLOAT_TOLERANCE = 1e-6
+
+# A freezing room calls for heat this far (°C) below its floor, whatever the deadband
+_FROST_DEADBAND = 0.3
 
 
 class HeatingLogic:
@@ -23,6 +28,22 @@ class HeatingLogic:
         self._zone_avg_heating_active: dict[str, bool] = {}  # zone_id -> current demand state (hysteresis)
         # zone_id -> {"previous_target", "target_reached"}: same smart deadband as rooms
         self._zone_avg_target_state: dict[str, dict] = {}
+        # Rooms being heated against frost (hysteresis)
+        self._frost_heating: set[tuple[str, str]] = set()
+
+    def needs_frost_protection(self, zone_id: str, room_id: str, temp: float | None, floor: float) -> bool:
+        """Whether a room is so cold it must be heated whatever its zone's demand mode or
+        its other rooms say. Once it is, it's heated back up to the floor."""
+        key = (zone_id, room_id)
+        if temp is None:
+            self._frost_heating.discard(key)
+            return False
+        start = floor if key in self._frost_heating else floor - _FROST_DEADBAND
+        if temp < start - _FLOAT_TOLERANCE:
+            self._frost_heating.add(key)
+            return True
+        self._frost_heating.discard(key)
+        return False
 
     def calculate_heating_need(
         self, zone_id: str, room_id: str, room_temp: float | None, target_temp: float | None
@@ -136,15 +157,16 @@ class HeatingLogic:
             True if zone needs heating, False otherwise
         """
         _zone_id_key = zone_id
-        # Frost protection: a room switched off by the user that's freezing gets heat,
-        # whatever the mode (an average could hide it)
+        # Frost protection: a freezing room gets heat, whatever the mode (an average could
+        # hide it), also if it's switched off or held by the watchdog
         if any(data.get("frost_protection") for data in rooms.values()):
             return True
 
-        # Rooms switched off by the user, or held by the watchdog, take no part in zone demand
+        # Rooms switched off by the user, held by the watchdog (nothing to go by), or that
+        # failed take no part in zone demand
         rooms = {
             room_id: data for room_id, data in rooms.items()
-            if not data.get("off") and not data.get("watchdog")
+            if not data.get("off") and not data.get("held") and not data.get("failed")
         }
 
         # A boosted room that wants heat gets it whatever the mode (an average could hide
@@ -165,7 +187,7 @@ class HeatingLogic:
             target_temps = []
 
             for room_data in rooms.values():
-                room_temp = room_data.get("temperature")
+                room_temp = room_data.get("control_temperature", room_data.get("temperature"))
                 target_temp = room_data.get("target_temperature")
 
                 if room_temp is not None and target_temp is not None:
@@ -223,11 +245,24 @@ class HeatingLogic:
         }
 
     def restore_state(self, stored_state: dict) -> None:
-        """Restore room heating state from storage."""
-        if isinstance(stored_state, dict) and "room_heating_state" in stored_state:
-            self.room_heating_state = stored_state.get("room_heating_state", {})
-            self._zone_avg_heating_active = stored_state.get("zone_avg_heating_active", {})
-            self._zone_avg_target_state = stored_state.get("zone_avg_target_state", {})
-        else:
-            # Backward-compat: old storage stored room_heating_state directly
-            self.room_heating_state = stored_state
+        """Restore room heating state from storage, leaving out anything unusable."""
+        # Backward-compat: old storage stored room_heating_state directly
+        nested = "room_heating_state" in stored_state
+        self.room_heating_state = clean_rooms(
+            stored_state["room_heating_state"] if nested else stored_state, _clean_heating_state
+        )
+        if not nested:
+            return
+        self._zone_avg_heating_active = {
+            zone_id: bool(active) for zone_id, active in as_dict(stored_state.get("zone_avg_heating_active")).items()
+        }
+        self._zone_avg_target_state = {
+            zone_id: clean for zone_id, state in as_dict(stored_state.get("zone_avg_target_state")).items()
+            if (clean := _clean_heating_state(state)) is not None
+        }
+
+
+def _clean_heating_state(state: Any) -> dict | None:
+    if not isinstance(state, dict):
+        return None
+    return {**state, "previous_target": as_number(state.get("previous_target"))}

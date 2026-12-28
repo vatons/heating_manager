@@ -1,4 +1,7 @@
 """Data coordinator for Heating Manager."""
+import asyncio
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 import logging
 from typing import Any
@@ -17,20 +20,27 @@ from .const import (
     CONF_MONITORING_ONLY,
     CONF_ROOMS,
     CONF_SCHEDULE,
+    CONF_SENSORS,
     CONF_TEMPERATURE_OFFSET,
     DEFAULT_BOOST_TEMP_INCREASE,
     DEFAULT_HEATING_DEMAND_MODE,
+    DEFAULT_FAILSAFE_MINUTES,
     DEFAULT_MAX_HEATING_DURATION,
+    DEFAULT_SENSOR_TIMEOUT,
     DOMAIN,
+    MAX_BOOST_DURATION,
     MAX_BOOST_TEMP,
+    MIN_BOOST_DURATION,
     STORAGE_KEY,
     STORAGE_VERSION,
 )
 from .boost_manager import BoostManager
+from .entry_data import GLOBAL_UNIQUE_ID
 from .heating_analytics import HeatingAnalytics
 from .heating_logic import HeatingLogic
 from .schedule_manager import ScheduleManager
-from .temperature_manager import TemperatureManager
+from .stored_state import as_dict, as_number, clean_override, clean_rooms
+from .temperature_manager import TRV_SILENT_TIME_NO_SENSORS, TemperatureManager, state_last_reported
 from .trv_controller import TRVController
 from .trv_manager import TRVManager
 from .units import sensor_celsius, to_celsius
@@ -46,12 +56,58 @@ LOG_SAVE_DELAY = 1800  # seconds
 MISSING_ENTITY_GRACE = timedelta(minutes=10)  # allow integrations to load after a restart
 # Watchdog: a heated room whose reading hasn't changed at all for this long has a stuck sensor
 STUCK_SENSOR_TIME = timedelta(hours=2)
+# ...or for this long while it's only calling: a heat source entity may say "off" wrongly
+STUCK_SENSOR_CALLING_TIME = timedelta(hours=6)
+# A coarse sensor in a room holding steady on a cold day looks stuck. If holding the room
+# makes the reading move, the sensor works, and isn't doubted again for this long.
+SENSOR_PROVEN_TIME = timedelta(hours=12)
+# Time between two updates counts as heating for at most this long
+MAX_UPDATE_GAP = timedelta(minutes=15)
 # ...and it's working again once its reading moves this far
 SENSOR_MOVED = 0.1
 MISSING_ENTITIES_ISSUE = "missing_entities"
 # A room without a working sensor for this long gets a repair notice
 SENSOR_PROBLEM_GRACE = timedelta(minutes=10)
 SENSOR_PROBLEMS_ISSUE = "sensor_problems"
+# A TRV that's unavailable, or whose commands fail, for this long gets a repair notice
+TRV_PROBLEM_GRACE = timedelta(minutes=30)
+TRV_PROBLEMS_ISSUE = "trv_problems"
+# A room heated this long without getting warmer, and this far (°C) below target, gets a notice
+NOT_WARMING_TIME = timedelta(hours=4)
+NOT_WARMING_RISE = 1.0
+NOT_WARMING_DEFICIT = 1.5
+NOT_WARMING_ISSUE = "not_warming"
+# Readings of one room this far apart (°C) for this long get a notice: one of them is wrong
+SENSORS_APART = 4.0
+TRV_COLDER = 5.0                # TRVs normally read warmer than the room, not colder
+DISAGREEMENT_GRACE = timedelta(hours=2)
+DISAGREEMENT_ISSUE = "readings_disagree"
+# TRVs' readings count against a working sensor's (for frost) once it hasn't moved for this
+# long: it may be stuck
+SENSOR_QUIET_TIME = timedelta(hours=3)
+# A sensor thought to be stuck isn't reported while its room's TRVs agree to within this (°C)
+SENSOR_AGREES = 1.5
+# How long to heat each hour (minutes) for a TRV that says a room is freezing although its
+# sensor, which moves, doesn't; and not once that sensor reads this (°C)
+FROST_DISPUTED_MINUTES = 15
+FROST_DISPUTED_MAX_TEMP = 23.0
+# If a sensor turns out to be stuck, what was learned up to this long after it moved is kept
+SENSOR_TRUSTED_TIME = timedelta(minutes=30)
+# A held room's TRVs are set to its target, but at most this (°C): enough to be safe, if
+# other rooms make the boiler run, without heating for a sensor that may be wrong
+HELD_SETBACK_TEMP = 16.0
+# A zone whose update fails keeps its last demand for this long
+FAILED_ZONE_HOLD = timedelta(hours=1)
+# The failsafe doesn't run when it's at least this warm outside (°C)
+FAILSAFE_MAX_OUTDOOR = 12.0
+# The documentation's boiler automation uses this entity
+DEFAULT_GLOBAL_ENTITY = "climate.heating_manager"
+BOILER_AUTOMATION_ISSUE = "boiler_automation"
+NEVER = dt_util.utc_from_timestamp(0)
+ISSUES = (
+    MISSING_ENTITIES_ISSUE, SENSOR_PROBLEMS_ISSUE, TRV_PROBLEMS_ISSUE, NOT_WARMING_ISSUE,
+    DISAGREEMENT_ISSUE, BOILER_AUTOMATION_ISSUE,
+)
 
 
 class _HeatingManagerStore(Store):
@@ -93,7 +149,8 @@ class DemandHold:
             self.state = requested
             self.changed_at = now if requested else None
             return requested, None
-        if requested != self.state and self.changed_at is not None:
+        # changed_at in the future: the clock has been put back, so how long is unknown
+        if requested != self.state and self.changed_at is not None and now >= self.changed_at:
             held_for = now - self.changed_at
             if self.state and held_for < min_on:
                 return True, "min_on"
@@ -131,6 +188,9 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         config_entry: ConfigEntry | None = None,
         outdoor_temperature_entity: str | None = None,
         max_heating_duration: int = DEFAULT_MAX_HEATING_DURATION,
+        sensor_timeout: int = DEFAULT_SENSOR_TIMEOUT,
+        ignored_entities: list[str] | None = None,
+        failsafe_minutes: int = DEFAULT_FAILSAFE_MINUTES,
     ) -> None:
         """Initialize the coordinator."""
         super().__init__(
@@ -156,6 +216,15 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         self._state_save_pending = False
         self._log_save_pending = False
 
+        # One update at a time: an older, slower one mustn't overwrite a newer one's result
+        # (Home Assistant only makes sure of this itself in later versions)
+        self._update_lock = asyncio.Lock()
+        # See batch_changes
+        self._batch_depth = 0
+        self._batch_changed = False
+        # Lines for the repair notice: entities in the configuration that can't be used
+        self.ignored_entities = ignored_entities or []
+
         # Runtime state
         self.away_mode = False
         self.manual_zone_temp: dict[str, dict] = {}  # zone_id -> {temperature, last_scheduled_temp}
@@ -174,21 +243,49 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         self.min_boiler_off_time = timedelta(minutes=min_boiler_off_time)
         # 0: watchdog off
         self.max_heating_duration = timedelta(minutes=max_heating_duration) if max_heating_duration else None
-        # (zone_id, room_id) -> {"value", "since"}: the reading a heated room has held, and since when
+        # (zone_id, room_id) -> {"value", "heated", "calling", "checked"}: the reading a room
+        # wanting heat has held, and for how long it has been heated and calling meanwhile
         self._room_reading_held: dict[tuple[str, str], dict[str, Any]] = {}
         # (zone_id, room_id) -> {"reason", "value"}: rooms the watchdog holds at minimum
         self.watchdog_faults: dict[tuple[str, str], dict[str, Any]] = {}
+        # (zone_id, room_id) -> when a doubted sensor turned out to work
+        self._sensor_proven: dict[tuple[str, str], datetime] = {}
+        # The same for each TRV's reading, (zone_id, room_id, trv_id), while heating relies on
+        # it: what it's held, those found stuck and where, and when one turned out to work
+        self._trv_reading_held: dict[tuple[str, ...], dict[str, Any]] = {}
+        self._trv_stuck: dict[tuple[str, ...], float] = {}
+        self._trv_proven: dict[tuple[str, ...], datetime] = {}
+        # (zone_id, room_id) -> what the room's sensors read when they last moved, when that
+        # was, and the TRV offsets learned until then (see _sensor_quiet)
+        self._sensor_moved: dict[tuple[str, str], dict[str, Any]] = {}
+        # What failed unexpectedly, and since when: (zone_id,), (zone_id, room_id) or ("extra", what)
+        self._failures: dict[tuple[str, ...], datetime] = {}
+        # When this update and the one before began
+        self._this_update: datetime | None = None
+        self._previous_update: datetime | None = None
+        # An override ended in this update, so the state is saved at once
+        self._overrides_expired = False
+        # Minutes of each hour the boiler runs for a zone without any temperature (0: off)
+        self.failsafe_minutes = failsafe_minutes
+        self._blind_since: dict[str, datetime] = {}     # zone_id -> no temperature since
+        # (zone_id, room_id) -> {"lowest", "heated", "checked"}: a room being heated
+        self._warming: dict[tuple[str, str], dict[str, Any]] = {}
+        # (zone_id, room_id) -> readings too far apart since
+        self._disagree_since: dict[tuple[str, str], datetime] = {}
         self._zone_demand_holds: dict[str, DemandHold] = {}
         self._global_demand_hold = DemandHold()
         self.global_heating_demand = False
         self.global_demand_hold: str | None = None
-        self._missing_issue_active = False
+        self._active_issues: set[str] = set()
+        # trv_id -> (since, what's wrong)
+        self._trv_problems: dict[str, tuple[datetime, str]] = {}
         # (zone_id, room_id) -> first seen without a working sensor (UTC)
         self._sensor_problem_since: dict[tuple[str, str], datetime] = {}
-        self._sensor_issue_active = False
 
         # Initialize manager components
-        self.temperature_manager = TemperatureManager(hass, fallback_mode)
+        self.temperature_manager = TemperatureManager(
+            hass, fallback_mode, timedelta(minutes=sensor_timeout)
+        )
         self.schedule_manager = ScheduleManager(minimum_temp)
         self.heating_logic = HeatingLogic(heating_deadband)
         self.boost_manager = BoostManager(hass, boost_duration)
@@ -203,6 +300,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             ema_alpha=trv_offset_ema_alpha,
         )
         self.trv_manager = TRVManager(self.trv_controller)
+        self.temperature_manager.trv_offset = self.trv_controller.learned_offset
 
         # Initialize heating analytics
         if analytics_enabled:
@@ -218,269 +316,504 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
 
     async def _async_update_data(self) -> dict:
         """Fetch data from sensors and update heating logic."""
+        async with self._update_lock:
+            try:
+                return await self._async_update()
+            except Exception as err:
+                _LOGGER.exception("Error updating heating manager data: %s", err)
+                raise UpdateFailed(f"Error updating data: {err}") from err
+
+    async def _async_update(self) -> dict:
+        if not self._loaded_state:
+            self._loaded_state = True
+            await self._load_state()
+
+        self.trv_controller.start_update()
+        zones = self.config.get("zones", {})
+        current_time = dt_util.now()
+        self.outdoor_temperature = self._read_outdoor_temperature()
+        self._overrides_expired = False
+        self._previous_update, self._this_update = self._this_update, dt_util.utcnow()
+
+        result = {}
+        for zone_id, zone_config in zones.items():
+            if not isinstance(zone_config, dict):
+                _LOGGER.error(
+                    "Zone '%s' config must be a mapping, got %s — skipping",
+                    zone_id, type(zone_config).__name__,
+                )
+                continue
+            # A fault in one zone (or room, see _update_zone) must cost only that one:
+            # failing the update would stop the heating and frost protection everywhere
+            try:
+                result[zone_id] = await self._update_zone(zone_id, zone_config, zones, current_time)
+            except Exception:
+                self._log_failure((zone_id,), f"Zone {zone_id}")
+                result[zone_id] = self._failed_zone(zone_id, zone_config)
+            else:
+                self._failures.pop((zone_id,), None)
+
+        # Only figures and notices to look at: heating mustn't stop for them
+        self._run_extra("Heating analytics", self._record_analytics, result, current_time)
+        self._run_extra("The analytics log", self._save_log_later)
+        self._run_extra("The check for missing entities", self._async_check_missing_entities, zones)
+        self._run_extra("The check for sensor problems", self._async_check_sensor_problems, result)
+        self._run_extra("The check for TRV problems", self._async_check_trv_problems, result)
+        self._run_extra("The check for cold rooms", self._async_check_not_warming, result)
+        self._run_extra("The check for disagreeing readings", self._async_check_disagreement, result)
+        self._run_extra("The check of boiler automations", self._async_check_boiler_automation)
+
+        # Global demand (any zone), with the same minimum on/off times, so zones
+        # taking turns can't short-cycle a boiler shared between them
+        self.global_heating_demand, self.global_demand_hold = self._global_demand_hold.apply(
+            any(zone.get("heating_demand") for zone in result.values()),
+            dt_util.utcnow(),
+            self.min_boiler_on_time,
+            self.min_boiler_off_time,
+        )
+
+        if self._overrides_expired:
+            try:
+                await self._save_state()
+            except Exception:
+                self._log_failure(("extra", "save"), "Saving the state")
+            else:
+                self._failures.pop(("extra", "save"), None)
+        elif not self._state_save_pending:
+            # Learned TRV offsets, heating state and analytics change every
+            # update; persist them periodically (and on shutdown) so they
+            # survive restarts and power cuts.
+            self._state_save_pending = True
+            self._store.async_delay_save(self._state_data, STATE_SAVE_DELAY)
+
+        return result
+
+    def _log_failure(self, key: tuple[str, ...], what: str) -> None:
+        """Log an unexpected error (from an except block) when it starts, not at every update."""
+        if key not in self._failures:
+            self._failures[key] = dt_util.utcnow()
+            _LOGGER.exception("%s: unexpected error; the rest of the house carries on", what)
+
+    def _run_extra(self, what: str, function: Callable[..., None], *args: Any) -> None:
+        """Run something the heating can do without."""
+        key = ("extra", what)
         try:
-            # Load persistent state on first run; flag is set before the await
-            # so a concurrent refresh cannot enter _load_state() a second time.
-            if not self._loaded_state:
-                self._loaded_state = True
-                await self._load_state()
+            function(*args)
+        except Exception:
+            self._log_failure(key, what)
+        else:
+            self._failures.pop(key, None)
 
-            self.trv_controller.start_update()
-            zones = self.config.get("zones", {})
-            current_time = dt_util.now()
-            self.outdoor_temperature = self._read_outdoor_temperature()
-            _state_changed = False  # Track whether any override was auto-expired
+    def _save_log_later(self) -> None:
+        if (
+            self.heating_analytics is not None
+            and self.heating_analytics.log_version != self._log_saved_version
+            and not self._log_save_pending
+        ):
+            self._log_save_pending = True
+            self._log_store.async_delay_save(self._log_data, LOG_SAVE_DELAY)
 
-            result = {}
+    def _empty_zone(self, zone_id: str, zone_config: dict) -> dict[str, Any]:
+        """A zone's data before anything is known: no rooms, no demand."""
+        return {
+            "rooms": {},
+            "schedule": zone_config.get(CONF_SCHEDULE, {}),
+            "name": zone_config.get("name", zone_id),
+            "heating_demand": False,
+            "heating_demand_requested": False,
+            "demand_hold": None,
+            "failsafe": False,
+            "monitoring_only": bool(zone_config.get(CONF_MONITORING_ONLY, False)),
+            "heating_demand_mode": zone_config.get(CONF_HEATING_DEMAND_MODE, self.heating_demand_mode),
+            "heat_source": zone_config.get(CONF_HEAT_SOURCE),
+            "heat_flowing": False,
+            "heat_flowing_basis": "zone_demand",
+            "manual_zone_override": {**self._override_info(None), **self._until({}, [], None)},
+            "schedule_info": {"current_temperature": None, "current_period": None, "next_period": None},
+        }
 
-            for zone_id, zone_config in zones.items():
-                if not isinstance(zone_config, dict):
-                    _LOGGER.error(
-                        "Zone '%s' config must be a mapping, got %s — skipping",
-                        zone_id, type(zone_config).__name__,
-                    )
-                    continue
+    def _failed_room(self, room_id: str, room_config: Any) -> dict[str, Any]:
+        """A room whose update failed: nothing known, nothing asked for."""
+        room_config = room_config if isinstance(room_config, dict) else {}
+        return {
+            "name": room_config.get("name", room_id),
+            "failed": True,
+            "temperature": None,
+            "control_temperature": None,
+            "trv_temperature": None,
+            "trv_readings": {},
+            "relies_on_trv": False,
+            "target_temperature": None,
+            "boost": None,
+            "needs_heating": False,
+            "heated": False,
+            "off": False,
+            "watchdog": None,
+            "held": False,
+            "frost_protection": False,
+            "trvs": room_config.get("trvs") or [],
+            "sensors": [],
+            "temperature_source": "unavailable",
+            "sensors_status": [],
+            "temperature_last_seen": None,
+            "trv_offset_info": {},
+            "heating_analytics": None,
+            "manual_room_override": {**self._override_info(None), **self._until({}, [], None)},
+        }
 
-                zone_data = {
-                    "rooms": {},
-                    "schedule": zone_config.get(CONF_SCHEDULE, {}),
-                    "name": zone_config.get("name", zone_id),
-                    "heating_demand": False,
-                    "monitoring_only": bool(zone_config.get(CONF_MONITORING_ONLY, False)),
-                }
+    def _failed_zone(self, zone_id: str, zone_config: dict) -> dict[str, Any]:
+        """A zone whose update failed. It carries on calling for heat (or not) as it last
+        did for FAILED_ZONE_HOLD: a passing fault shouldn't switch the boiler."""
+        zone_data = self._empty_zone(zone_id, zone_config)
+        rooms = zone_config.get(CONF_ROOMS)
+        for room_id, room_config in rooms.items() if isinstance(rooms, dict) else ():
+            zone_data["rooms"][room_id] = self._failed_room(room_id, room_config)
+        previous = (self.data or {}).get(zone_id, {})
+        if timedelta(0) <= dt_util.utcnow() - self._failures[(zone_id,)] < FAILED_ZONE_HOLD:
+            for key in ("heating_demand", "heating_demand_requested"):
+                zone_data[key] = bool(previous.get(key)) and not zone_data["monitoring_only"]
+        elif not zone_data["monitoring_only"]:
+            for key in ("failsafe", "heating_demand", "heating_demand_requested"):
+                zone_data[key] = self._failsafe(zone_id, zone_data["rooms"])
+        return zone_data
 
-                rooms = zone_config.get(CONF_ROOMS, {})
-                if not isinstance(rooms, dict):
-                    _LOGGER.error(
-                        "Zone '%s': 'rooms' must be a mapping, got %s — skipping zone",
-                        zone_id, type(rooms).__name__,
-                    )
-                    result[zone_id] = zone_data
-                    continue
+    async def _update_zone(self, zone_id: str, zone_config: dict, zones: dict, current_time: datetime) -> dict:
+        """Work out what a zone and its rooms need, and send its TRVs their setpoints."""
+        zone_data = self._empty_zone(zone_id, zone_config)
+        rooms = zone_config.get(CONF_ROOMS, {})
+        if not isinstance(rooms, dict):
+            _LOGGER.error(
+                "Zone '%s': 'rooms' must be a mapping, got %s — skipping zone",
+                zone_id, type(rooms).__name__,
+            )
+            return zone_data
 
-                if self._expire_overrides(zone_id, zone_config, current_time):
-                    _state_changed = True
+        if self._expire_overrides(zone_id, zone_config, current_time):
+            self._overrides_expired = True
 
-                trv_commands: list[dict[str, Any]] = []
-                for room_id, room_config in rooms.items():
-                    if not isinstance(room_config, dict):
-                        _LOGGER.error(
-                            "Zone '%s', room '%s' config must be a mapping, got %s — skipping",
-                            zone_id, room_id, type(room_config).__name__,
-                        )
-                        continue
-
-                    # Get room temperature from sensors with metadata
-                    room_temp, temp_metadata = await self.temperature_manager.get_room_temperature(
-                        zone_id, room_id, room_config, zones
-                    )
-
-                    # Check for boost
-                    boost_info = self.boost_manager.get_boost_info(zone_id, room_id, current_time)
-
-                    # Get target temperature - priority: away > boost > manual room > manual zone > schedule.
-                    # The room's temperature_offset only adjusts targets the room inherits
-                    # (schedule, zone override); away, boost and a room's own manual
-                    # temperature are used exactly as set.
-                    if self.away_mode:
-                        target_temp = self.frost_protection_temp
-                        _LOGGER.debug(
-                            "Zone %s / Room %s: Using away mode temp: %.1f°C",
-                            zone_id,
-                            room_id,
-                            target_temp,
-                        )
-                    elif boost_info:
-                        target_temp = boost_info["temperature"]
-                        _LOGGER.debug(
-                            "Zone %s / Room %s: Using boost temp: %.1f°C",
-                            zone_id,
-                            room_id,
-                            target_temp,
-                        )
-                    elif room_id in self.manual_room_temp.get(zone_id, {}):
-                        target_temp = self.manual_room_temp[zone_id][room_id]["temperature"]
-                        _LOGGER.debug(
-                            "Zone %s / Room %s: Using room manual temp: %.1f°C",
-                            zone_id,
-                            room_id,
-                            target_temp,
-                        )
-                    else:
-                        target_temp = self._room_default_temperature(
-                            zone_id, room_id, zone_config, room_config, current_time
-                        )
-
-                    # Safety check: ensure target_temp is never None
-                    if target_temp is None:
-                        _LOGGER.error(
-                            "CRITICAL: target_temp is None for Zone %s / Room %s. "
-                            "This should not happen. Using minimum_temp as fallback.",
-                            zone_id,
-                            room_id,
-                        )
-                        target_temp = self.minimum_temp
-
-                    room_off = self.is_room_off(zone_id, room_id)
-                    watchdog = self._watchdog_fault(zone_id, room_id, room_temp, temp_metadata["source"])
-
-                    # Determine if room needs heating using smart deadband logic. A room
-                    # switched off is only kept from freezing.
-                    needs_heating = self.heating_logic.calculate_heating_need(
-                        zone_id, room_id, room_temp,
-                        self.frost_protection_temp if room_off else target_temp,
-                    )
-                    frost_protection = (
-                        room_off and needs_heating and not watchdog and not zone_data["monitoring_only"]
-                    )
-                    if frost_protection:
-                        target_temp = self.frost_protection_temp
-
-                    if zone_data["monitoring_only"]:
-                        # Monitoring-only zone: report temperatures, never heat or touch TRVs
-                        needs_heating = False
-                    elif watchdog or (room_off and not frost_protection):
-                        # Switched off by the user (and not freezing), or held by the
-                        # watchdog (a faulty sensor): hold TRVs at minimum, no demand
-                        needs_heating = False
-                        for trv_id in room_config.get("trvs", []):
-                            await self.trv_controller.set_trv_setpoint(trv_id, self.minimum_temp)
-                    else:
-                        # TRV setpoints are sent once the zone's demand is known
-                        trv_commands.append(dict(
-                            room_id=room_id, room_config=room_config, target_temp=target_temp,
-                            room_temp=room_temp, needs_heating=needs_heating,
-                            # Only learn TRV offsets against the room's own sensors
-                            learn_offset=temp_metadata["source"] == "local_sensors",
-                        ))
-
-                    # Extract sensor entity IDs for backwards compatibility in attributes
-                    sensor_entity_ids = self.temperature_manager.get_sensor_entity_ids(room_config)
-
-                    zone_data["rooms"][room_id] = {
-                        "name": room_config.get("name", room_id),
-                        "temperature": room_temp,
-                        "target_temperature": target_temp,
-                        "boost": boost_info,
-                        "needs_heating": needs_heating,
-                        "off": room_off,
-                        "watchdog": watchdog,
-                        "frost_protection": frost_protection,
-                        "trvs": room_config.get("trvs", []),
-                        "sensors": sensor_entity_ids,
-                        "temperature_source": temp_metadata["source"],
-                        "sensors_status": temp_metadata["sensors_status"],
-                        "temperature_last_seen": temp_metadata["last_seen"],
-                        "trv_offset_info": {},  # filled in once TRV setpoints are sent
-                        "heating_analytics": None,  # filled in once the zone's demand is known
-                        "manual_room_override": self._override_info(
-                            self.manual_room_temp.get(zone_id, {}).get(room_id)
-                        ),
-                    }
-
-                # Calculate zone heating demand based on configured mode
-                zone_demand_mode = zone_config.get(
-                    CONF_HEATING_DEMAND_MODE, self.heating_demand_mode
+        trv_commands: list[dict[str, Any]] = []
+        for room_id, room_config in rooms.items():
+            if not isinstance(room_config, dict):
+                _LOGGER.error(
+                    "Zone '%s', room '%s' config must be a mapping, got %s — skipping",
+                    zone_id, room_id, type(room_config).__name__,
                 )
-                if zone_data["monitoring_only"]:
-                    zone_data["heating_demand"] = False
-                    zone_data["heating_demand_requested"] = False
-                    zone_data["demand_hold"] = None
-                else:
-                    requested = self.heating_logic.calculate_zone_heating_demand(
-                        zone_data["rooms"], zone_demand_mode, zone_id=zone_id
-                    )
-                    hold = self._zone_demand_holds.setdefault(zone_id, DemandHold())
-                    zone_data["heating_demand_requested"] = requested
-                    zone_data["heating_demand"], zone_data["demand_hold"] = hold.apply(
-                        requested, dt_util.utcnow(),
-                        self.min_boiler_on_time, self.min_boiler_off_time,
-                    )
-                zone_data["heating_demand_mode"] = zone_demand_mode
-                self._update_heat_flow(zone_id, zone_config, zone_data, current_time)
-                await self._send_trv_setpoints(zone_id, zone_data, trv_commands)
-                zone_data["manual_zone_override"] = self._override_info(self.manual_zone_temp.get(zone_id))
-                # When each override's temperature ends: the next schedule change, or
-                # for a skip the change after the one skipped to
-                upcoming = self.schedule_manager.upcoming_changes(zone_config, current_time, 2)
-                for info in (
-                    zone_data["manual_zone_override"],
-                    *(room["manual_room_override"] for room in zone_data["rooms"].values()),
-                ):
-                    info.update(self._until(info, upcoming, current_time))
-
-                # Pre-compute schedule period info once per update so
-                # ZoneClimate.extra_state_attributes can read cached data
-                # rather than recomputing on every HA state query.
-                _current_period, _next_period = self.schedule_manager.get_period_info(
-                    zone_config, current_time
+                continue
+            try:
+                room_data, command = await self._update_room(
+                    zone_id, room_id, zone_config, room_config, zones, current_time, zone_data["monitoring_only"],
                 )
-                zone_data["schedule_info"] = {
-                    "current_temperature": self.schedule_manager.get_scheduled_temperature(
-                        zone_config, current_time
-                    ),
-                    "current_period": _current_period,
-                    "next_period": _next_period,
-                }
+            except Exception:
+                self._log_failure((zone_id, room_id), f"Zone {zone_id} / room {room_id}")
+                zone_data["rooms"][room_id] = self._failed_room(room_id, room_config)
+                continue
+            self._failures.pop((zone_id, room_id), None)
+            zone_data["rooms"][room_id] = room_data
+            if command is not None:
+                trv_commands.append(command)
 
-                await self._run_watchdog(zone_id, zone_config, zone_data)
+        if not zone_data["monitoring_only"]:
+            requested = self.heating_logic.calculate_zone_heating_demand(
+                zone_data["rooms"], zone_data["heating_demand_mode"], zone_id=zone_id
+            )
+            zone_data["failsafe"] = self._failsafe(zone_id, zone_data["rooms"])
+            requested = requested or zone_data["failsafe"]
+            hold = self._zone_demand_holds.setdefault(zone_id, DemandHold())
+            zone_data["heating_demand_requested"] = requested
+            zone_data["heating_demand"], zone_data["demand_hold"] = hold.apply(
+                requested, dt_util.utcnow(), self.min_boiler_on_time, self.min_boiler_off_time,
+            )
+        self._update_heat_flow(zone_id, zone_config, zone_data, current_time)
+        await self._send_trv_setpoints(zone_id, zone_data, trv_commands)
+        zone_data["manual_zone_override"] = self._override_info(self.manual_zone_temp.get(zone_id))
+        # When each override's temperature ends: the next schedule change, or
+        # for a skip the change after the one skipped to
+        upcoming = self.schedule_manager.upcoming_changes(zone_config, current_time, 2)
+        for info in (
+            zone_data["manual_zone_override"],
+            *(room["manual_room_override"] for room in zone_data["rooms"].values()),
+        ):
+            info.update(self._until(info, upcoming, current_time))
 
-                result[zone_id] = zone_data
+        # Pre-compute schedule period info once per update so
+        # ZoneClimate.extra_state_attributes can read cached data
+        # rather than recomputing on every HA state query.
+        current_period, next_period = self.schedule_manager.get_period_info(zone_config, current_time)
+        zone_data["schedule_info"] = {
+            "current_temperature": self.schedule_manager.get_scheduled_temperature(zone_config, current_time),
+            "current_period": current_period,
+            "next_period": next_period,
+        }
 
-            self._record_analytics(result, current_time)
-            if self.heating_analytics is not None and self.heating_analytics.log_version != self._log_saved_version:
-                if not self._log_save_pending:
-                    self._log_save_pending = True
-                    self._log_store.async_delay_save(self._log_data, LOG_SAVE_DELAY)
-            self._async_check_missing_entities(zones)
-            self._async_check_sensor_problems(result)
+        self._run_watchdog(zone_id, zone_config, zone_data)
+        return zone_data
 
-            # Global demand (any zone), with the same minimum on/off times, so zones
-            # taking turns can't short-cycle a boiler shared between them
-            self.global_heating_demand, self.global_demand_hold = self._global_demand_hold.apply(
-                any(zone.get("heating_demand") for zone in result.values()),
-                dt_util.utcnow(),
-                self.min_boiler_on_time,
-                self.min_boiler_off_time,
+    def _room_target(
+        self, zone_id: str, room_id: str, zone_config: dict, room_config: dict,
+        boost_info: dict | None, current_time: datetime,
+    ) -> float:
+        """The room's target - priority: away > boost > manual room > manual zone > schedule.
+
+        The room's temperature_offset only adjusts targets the room inherits (schedule,
+        zone override); away, boost and a room's own manual temperature are used as set.
+        """
+        if self.away_mode:
+            return self.frost_protection_temp
+        if boost_info:
+            return boost_info["temperature"]
+        if room_id in self.manual_room_temp.get(zone_id, {}):
+            target = self.manual_room_temp[zone_id][room_id]["temperature"]
+        else:
+            target = self._room_default_temperature(zone_id, room_id, zone_config, room_config, current_time)
+        if target is None:
+            _LOGGER.error(
+                "CRITICAL: target_temp is None for Zone %s / Room %s. "
+                "This should not happen. Using minimum_temp as fallback.",
+                zone_id, room_id,
+            )
+            return self.minimum_temp
+        return target
+
+    async def _update_room(
+        self, zone_id: str, room_id: str, zone_config: dict, room_config: dict,
+        zones: dict, current_time: datetime, monitoring_only: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Work out what a room needs. Returns its data, and the setpoint command for its
+        TRVs, sent once the zone's demand is known (None: already set, or left alone)."""
+        key = (zone_id, room_id)
+        room_temp, metadata = await self.temperature_manager.get_room_temperature(
+            zone_id, room_id, room_config, zones
+        )
+        source = metadata["source"]
+        boost_info = self.boost_manager.get_boost_info(zone_id, room_id, current_time)
+        target_temp = self._room_target(zone_id, room_id, zone_config, room_config, boost_info, current_time)
+        room_off = self.is_room_off(zone_id, room_id)
+        watchdog = self._watchdog_fault(zone_id, room_id, room_temp, source)
+
+        # What the room's TRVs say: as they read, and less how much warmer than the room
+        # they've been (learned while its sensors worked). None if that reading is stuck too.
+        trv_readings = self.temperature_manager.trv_readings(room_config)
+        usable = {
+            trv_id: value for trv_id, value in trv_readings.items()
+            if self._trv_reading_works((*key, trv_id), value)
+        }
+        estimates = [
+            value - self.temperature_manager.trv_correction(zone_id, room_id, trv_id, room_config)
+            for trv_id, value in usable.items()
+        ]
+        trv_estimate = sum(estimates) / len(estimates) if estimates else None
+        sensor_quiet = self._sensor_quiet(key, room_temp if source == "local_sensors" else None)
+
+        # The watchdog found the room's own reading faulty: heat it by its TRVs' instead
+        control_temp = trv_estimate if watchdog else room_temp
+        # Nothing left to go by: no call for heat (except against frost), TRVs at a setback
+        held = bool(watchdog) and control_temp is None
+
+        # Frost: the coldest reading counts, of each TRV too. A dead sensor can go on reporting
+        # its last temperature, and an average can hide a freezing TRV. While the sensor moves,
+        # either may be wrong: a TRV that reads far too low, which mustn't heat its room without
+        # end, or a sensor that has been left in a warm room. So then only for part of each hour,
+        # and not while the sensor says the room is hot, or it's mild outside.
+        if watchdog == "sensor_stuck" and estimates:
+            readings = estimates
+        elif source in ("local_sensors", "restored"):
+            use_trvs = sensor_quiet or watchdog or (
+                self._in_first_minutes(FROST_DISPUTED_MINUTES)
+                and room_temp is not None and room_temp < FROST_DISPUTED_MAX_TEMP
+                and not self._is_mild_outside()
+            )
+            readings = [room_temp, *(usable.values() if use_trvs else ())]
+        else:
+            readings = [room_temp, *estimates]
+        coldest = min((t for t in readings if t is not None), default=None)
+        # By the TRVs alone, so if their reading doesn't move either, it's no use
+        relies_on_trv = bool(watchdog) and control_temp is not None
+
+        if room_off or held:
+            # Only kept from freezing
+            frost_target = self.frost_protection_temp if room_off else min(self.frost_protection_temp, target_temp)
+            needs_heating = frost_protection = self.heating_logic.calculate_heating_need(
+                zone_id, room_id, coldest, frost_target
+            )
+            if frost_protection and not monitoring_only:
+                target_temp = frost_target
+        else:
+            # Smart deadband logic
+            needs_heating = self.heating_logic.calculate_heating_need(zone_id, room_id, control_temp, target_temp)
+            frost_protection = self.heating_logic.needs_frost_protection(
+                zone_id, room_id, coldest, min(self.frost_protection_temp, target_temp)
+            )
+            needs_heating = needs_heating or frost_protection
+        if frost_protection and coldest != room_temp:
+            relies_on_trv = True
+
+        command = None
+        if monitoring_only:
+            # Monitoring-only zone: report temperatures, never heat or touch TRVs
+            needs_heating = frost_protection = False
+        elif (room_off or held) and not frost_protection:
+            needs_heating = False
+            setpoint = self.minimum_temp if room_off else min(target_temp, HELD_SETBACK_TEMP)
+            for trv_id in room_config.get("trvs", []):
+                await self.trv_controller.set_trv_setpoint(trv_id, setpoint)
+        else:
+            command = dict(
+                room_id=room_id, room_config=room_config, target_temp=target_temp,
+                room_temp=coldest if frost_protection else control_temp,
+                needs_heating=needs_heating,
+                # Only learn TRV offsets against the room's own sensors
+                learn_offset=(
+                    source == "local_sensors" and not watchdog and (not frost_protection or coldest == room_temp)
+                ),
+                # Not where a TRV's own reading is the room's temperature
+                use_offset=bool(room_config.get(CONF_SENSORS)) and not (
+                    frost_protection and coldest != room_temp and coldest in usable.values()
+                ),
             )
 
-            if _state_changed:
-                await self._save_state()
-            elif not self._state_save_pending:
-                # Learned TRV offsets, heating state and analytics change every
-                # update; persist them periodically (and on shutdown) so they
-                # survive restarts and power cuts.
-                self._state_save_pending = True
-                self._store.async_delay_save(self._state_data, STATE_SAVE_DELAY)
+        return {
+            "name": room_config.get("name", room_id),
+            "failed": False,
+            "temperature": room_temp,
+            # What heating goes by: the temperature, or the TRVs' if the watchdog doubts it
+            "control_temperature": control_temp,
+            "trv_temperature": sum(trv_readings.values()) / len(trv_readings) if trv_readings else None,
+            "trv_readings": trv_readings,
+            "relies_on_trv": relies_on_trv,
+            "target_temperature": target_temp,
+            "boost": boost_info,
+            "needs_heating": needs_heating,
+            "off": room_off,
+            "watchdog": watchdog,
+            "held": held,
+            "frost_protection": frost_protection,
+            "trvs": room_config.get("trvs", []),
+            # Entity ids, for backwards compatibility in attributes
+            "sensors": self.temperature_manager.get_sensor_entity_ids(room_config),
+            "temperature_source": source,
+            "sensors_status": metadata["sensors_status"],
+            "temperature_last_seen": metadata["last_seen"],
+            "trv_offset_info": {},  # filled in once TRV setpoints are sent
+            "heating_analytics": None,  # filled in once the zone's demand is known
+            "manual_room_override": self._override_info(self.manual_room_temp.get(zone_id, {}).get(room_id)),
+        }, command
 
-            return result
+    def _trv_reading_works(self, key: tuple[str, ...], reading: float) -> bool:
+        """Whether to use a TRV's reading: not if it was found stuck and hasn't moved since."""
+        stuck_at = self._trv_stuck.get(key)
+        if stuck_at is None:
+            return True
+        if abs(reading - stuck_at) < SENSOR_MOVED - 1e-9:
+            return False
+        del self._trv_stuck[key]
+        self._trv_proven[key] = dt_util.utcnow()
+        return True
 
-        except Exception as err:
-            _LOGGER.exception("Error updating heating manager data: %s", err)
-            raise UpdateFailed(f"Error updating data: {err}")
+    def _sensor_quiet(self, key: tuple[str, str], room_temp: float | None) -> bool:
+        """Whether the room's own sensors have read the same for SENSOR_QUIET_TIME (or since
+        a restart). room_temp None: they have no reading now, so nothing is learned about them."""
+        now = dt_util.utcnow()
+        moved = self._sensor_moved.get(key)
+        if room_temp is not None and (
+            moved is None or moved["since"] > now or abs(room_temp - moved["value"]) >= SENSOR_MOVED - 1e-9
+        ):
+            moved = self._sensor_moved[key] = {
+                "value": room_temp, "since": now, "offsets": self.trv_controller.offsets(*key),
+                "devices": self._room_devices(*key),
+            }
+        elif room_temp is not None and now - moved["since"] < SENSOR_TRUSTED_TIME:
+            moved["offsets"] = self.trv_controller.offsets(*key)
+        return moved is None or now - moved["since"] >= SENSOR_QUIET_TIME
+
+    def _failsafe(self, zone_id: str, rooms: dict[str, dict]) -> bool:
+        """Whether to run the boiler although nothing in the zone has a temperature (sensors
+        and TRVs all offline): failsafe_minutes of every hour, if set. TRVs usually go on
+        regulating by themselves, so the heat gets where it's needed."""
+        now = dt_util.utcnow()
+        heated = [room for room in rooms.values() if room["trvs"]]
+        if not heated or any(
+            # A last known temperature, however old, says nothing about now
+            room["trv_readings"] or room["frost_protection"]
+            or (room["control_temperature"] is not None and room["temperature_source"] != "last_known")
+            for room in heated
+        ):
+            self._blind_since.pop(zone_id, None)
+            return False
+        since = self._blind_since.setdefault(zone_id, now)
+        if since > now:         # the clock has been put back
+            since = self._blind_since[zone_id] = now
+        if not self.failsafe_minutes or self._is_mild_outside():
+            return False
+        # By the clock, so all zones run together: a boiler they share would otherwise run
+        # for each in turn
+        return now - since >= SENSOR_PROBLEM_GRACE and self._in_first_minutes(self.failsafe_minutes)
+
+    def _is_mild_outside(self) -> bool:
+        return self.outdoor_temperature is not None and self.outdoor_temperature >= FAILSAFE_MAX_OUTDOOR
+
+    def _in_first_minutes(self, minutes: int) -> bool:
+        """Whether it's the first minutes of the hour, or the first update since they began
+        (updates can be 10 minutes apart)."""
+        now = dt_util.utcnow()
+        hour = now.replace(minute=0, second=0, microsecond=0)
+        return now.minute < minutes or (self._previous_update is not None and self._previous_update < hour)
 
     @callback
     def _expire_overrides(self, zone_id: str, zone_config: dict, current_time: datetime) -> bool:
-        """End the zone's and its rooms' overrides once the scheduled temperature has changed.
+        """End the zone's and its rooms' overrides at the next change of the schedule.
 
+        That's when the scheduled temperature is no longer what it was, or the time of the
+        change has passed: after an outage or a day off, the same temperature may be back.
         Checked at every update, also while away mode or a boost hides them: otherwise one
         set before going away would come back days later. Returns whether any ended.
         """
         scheduled = self.schedule_manager.get_scheduled_temperature(zone_config, current_time)
+        now = dt_util.as_utc(current_time)
+        next_change = self._next_change(zone_config, current_time)
+
+        def is_over(override: dict) -> bool:
+            ends = override.get("ends")
+            if override.get("last_scheduled_temp") != scheduled or (ends and now.timestamp() >= ends):
+                return True
+            # Kept up to date in case the schedule has been edited
+            override["ends"] = next_change
+            return False
+
         expired = False
         zone_override = self.manual_zone_temp.get(zone_id)
-        if zone_override is not None and zone_override.get("last_scheduled_temp") != scheduled:
+        if zone_override is not None and is_over(zone_override):
             del self.manual_zone_temp[zone_id]
             expired = True
             _LOGGER.debug("Zone %s: Schedule changed, cleared zone manual override", zone_id)
         rooms = self.manual_room_temp.get(zone_id, {})
-        for room_id in [r for r, override in rooms.items() if override.get("last_scheduled_temp") != scheduled]:
+        for room_id in [r for r, override in rooms.items() if is_over(override)]:
             del rooms[room_id]
             expired = True
             _LOGGER.debug("Zone %s / Room %s: Schedule changed, cleared room manual override", zone_id, room_id)
         if not rooms:
             self.manual_room_temp.pop(zone_id, None)
         return expired
+
+    def _next_change(self, zone_config: dict, current_time: datetime) -> float | None:
+        """When the zone's schedule next changes temperature, as a timestamp (UTC seconds)."""
+        upcoming = self.schedule_manager.upcoming_changes(zone_config, current_time, 1)
+        if not upcoming:
+            return None
+        when = upcoming[0][0]
+        now = current_time.timestamp()
+        if when.timestamp() <= now:
+            when = when.replace(fold=1)     # the hour that comes twice when clocks go back
+        return when.timestamp() if when.timestamp() > now else None
+
+    def _override(self, zone_config: dict, temperature: float, **extra: Any) -> dict[str, Any]:
+        """A manual temperature that lasts until the schedule's next change."""
+        now = dt_util.now()
+        return {
+            "temperature": temperature,
+            "last_scheduled_temp": self.schedule_manager.get_scheduled_temperature(zone_config, now),
+            "ends": self._next_change(zone_config, now),
+            **extra,
+        }
 
     def _apply_room_offset(
         self, zone_id: str, room_id: str, room_config: dict, temperature: float
@@ -627,75 +960,155 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             room_data["heated"] = heated
 
     def _watchdog_fault(self, zone_id: str, room_id: str, room_temp: float | None, source: str) -> str | None:
-        """The reason the watchdog holds this room, or None. A held room is released once
-        its sensors work again: back on its own sensors, or a stuck reading has moved."""
+        """Why the watchdog doubts this room's reading, or None. It's trusted again once its
+        sensors work: back on its own sensors, or a stuck reading has moved."""
         fault = self.watchdog_faults.get((zone_id, room_id))
         if fault is None:
             return None
         if fault["reason"] == "sensors_stale":
-            recovered = source == "local_sensors"
+            room_config = self.config["zones"][zone_id][CONF_ROOMS][room_id]
+            recovered = source == "local_sensors" or not room_config.get(CONF_SENSORS)
+        elif source == "local_sensors" and fault.get("source", source) not in ("local_sensors", "restored"):
+            # It was a fallback that was stuck; the room has a working sensor of its own now
+            recovered = True
         else:
-            recovered = room_temp is None or abs(room_temp - fault["value"]) >= SENSOR_MOVED - 1e-9
+            # Another source's reading (a fallback, while the sensor drops out) says nothing
+            recovered = (
+                source == fault.get("source", source)
+                and room_temp is not None
+                and abs(room_temp - fault["value"]) >= SENSOR_MOVED - 1e-9
+            )
         if recovered:
             _LOGGER.warning("Zone %s / room %s: sensor working again, heating resumes", zone_id, room_id)
             del self.watchdog_faults[(zone_id, room_id)]
+            if fault["reason"] == "sensor_stuck":
+                self._sensor_proven[(zone_id, room_id)] = dt_util.utcnow()
             self._room_reading_held.pop((zone_id, room_id), None)
             return None
         return fault["reason"]
 
-    async def _run_watchdog(self, zone_id: str, zone_config: dict, zone_data: dict) -> None:
-        """After a zone has called for heat continuously for max_heating_duration, look for
-        rooms keeping it calling because of a faulty sensor, and hold them at minimum.
+    @staticmethod
+    def _is_recent(when: datetime | None, now: datetime) -> bool:
+        return when is not None and timedelta(0) <= now - when < SENSOR_PROVEN_TIME
 
-        A room that's warming slowly, or holding steady below target on a cold day, isn't
-        a fault: it keeps heating. Faults are a calling room whose sensors are stale (on a
-        fallback temperature), or whose reading hasn't changed at all for STUCK_SENSOR_TIME
-        while heated. Overrides (boost, manual temperatures) are left alone.
+    @staticmethod
+    def _time_reading(
+        readings: dict, key: tuple[str, ...], value: float | None, now: datetime, heated: bool, calling: bool
+    ) -> dict[str, Any] | None:
+        """Keep count of how long a reading hasn't changed while its room was heated, and
+        while its zone was calling. value None: it isn't wanted now, so forget it."""
+        held = readings.get(key)
+        if value is None:
+            readings.pop(key, None)
+            return None
+        if held is None or abs(value - held["value"]) > 1e-9:
+            held = readings[key] = {
+                "value": value, "checked": now, "heated": timedelta(0), "calling": timedelta(0),
+            }
+            return held
+        # Pauses (a boiler cycling, the minimum off time) don't count, but don't
+        # start the count again either
+        passed = max(timedelta(0), min(now - held["checked"], MAX_UPDATE_GAP))
+        held["checked"] = now
+        if heated:
+            held["heated"] += passed
+        if calling:
+            held["calling"] += passed
+        return held
+
+    def _run_watchdog(self, zone_id: str, zone_config: dict, zone_data: dict) -> None:
+        """After a zone has called for heat continuously for max_heating_duration, look for
+        rooms keeping it calling because of a faulty sensor.
+
+        From the next update they're heated by their TRVs' own reading instead, or if that's
+        no use either, only against frost (see _update_room). A room that's warming slowly,
+        or holding steady below target on a cold day, isn't a fault. Faults are a calling
+        room whose sensors are stale (on a fallback temperature), or whose reading hasn't
+        changed at all for STUCK_SENSOR_TIME of being heated, in one go or not. Overrides
+        (boost, manual temperatures) are left alone.
         """
         now = dt_util.utcnow()  # UTC: wall-clock subtraction is off by an hour across DST
         for room_id, room_data in zone_data["rooms"].items():
             key = (zone_id, room_id)
-            held = self._room_reading_held.get(key)
-            if not room_data.get("heated") or room_data["temperature"] is None:
-                self._room_reading_held.pop(key, None)
-            elif held is None or abs(room_data["temperature"] - held["value"]) > 1e-9:
-                self._room_reading_held[key] = {"value": room_data["temperature"], "since": now}
+            wanted = room_data["needs_heating"]
+            heated, calling = bool(room_data.get("heated")), bool(zone_data["heating_demand"])
+            self._time_reading(
+                self._room_reading_held, key, room_data["temperature"] if wanted else None, now, heated, calling
+            )
+            for trv_id in room_data["trvs"]:
+                reading = room_data["trv_readings"].get(trv_id) if wanted else None
+                self._time_reading(self._trv_reading_held, (*key, trv_id), reading, now, heated, calling)
+            if room_data["relies_on_trv"]:
+                # Nothing else would end this room's heating
+                self._check_trv_readings(key, room_data["trvs"], now)
 
         if not zone_data["heating_demand"]:
             self._zone_heating_start.pop(zone_id, None)
             return
         started = self._zone_heating_start.setdefault(zone_id, now)
+        if started > now:       # the clock has been put back
+            started = self._zone_heating_start[zone_id] = now
         if self.max_heating_duration is None or now - started <= self.max_heating_duration:
             return
 
         rooms_config = zone_config.get(CONF_ROOMS, {})
         for room_id, room_data in zone_data["rooms"].items():
-            if not room_data["needs_heating"]:
+            if not room_data["needs_heating"] or room_data["watchdog"]:
                 continue
             key = (zone_id, room_id)
             source = room_data["temperature_source"]
             held = self._room_reading_held.get(key)
             if rooms_config.get(room_id, {}).get("sensors") and source not in ("local_sensors", "restored"):
                 reason = "sensors_stale"
-            elif held is not None and now - held["since"] >= STUCK_SENSOR_TIME:
+            elif (
+                held is not None
+                and (held["heated"] >= STUCK_SENSOR_TIME or held["calling"] >= STUCK_SENSOR_CALLING_TIME)
+                and not self._is_recent(self._sensor_proven.get(key), now)
+            ):
                 reason = "sensor_stuck"
             else:
                 continue
             _LOGGER.error(
-                "Zone %s / room %s: calling for heat for over %d minutes with %s; holding "
-                "its TRVs at minimum until its sensor works again",
+                "Zone %s / room %s: calling for heat for over %d minutes with %s; going by its "
+                "TRVs' own temperature, if they have one, until its sensor works again",
                 zone_id, room_id, self.max_heating_duration.total_seconds() // 60,
                 "stale sensors" if reason == "sensors_stale" else "a reading that hasn't changed",
             )
-            self.watchdog_faults[key] = {"reason": reason, "value": room_data["temperature"]}
+            self.watchdog_faults[key] = {
+                "reason": reason, "value": room_data["temperature"], "source": source,
+                "devices": self._room_devices(*key),
+            }
             room_data["watchdog"] = reason
-            room_data["needs_heating"] = False
-            room_data["frost_protection"] = False
-            for trv_id in room_data.get("trvs", []):
-                await self.trv_controller.set_trv_setpoint(trv_id, self.minimum_temp)
+            if reason == "sensor_stuck" and source == "trv":
+                # The stuck reading is the TRVs' own
+                self._trv_stuck.update(
+                    {(*key, trv_id): value for trv_id, value in room_data["trv_readings"].items()}
+                )
+            else:
+                self._check_trv_readings(key, room_data["trvs"], now)
+                if moved := self._sensor_moved.get(key):
+                    self.trv_controller.restore_offsets(zone_id, room_id, moved["offsets"])
         if any(key[0] == zone_id for key in self.watchdog_faults):
             # Look again after another full period if the zone keeps calling
             self._zone_heating_start[zone_id] = now
+
+    def _check_trv_readings(self, room: tuple[str, str], trv_ids: list[str], now: datetime) -> None:
+        """Stop using those of a room's TRV temperatures that haven't changed in hours of heating."""
+        for trv_id in trv_ids:
+            key = (*room, trv_id)
+            held = self._trv_reading_held.get(key)
+            if (
+                held is None
+                or (held["heated"] < STUCK_SENSOR_TIME and held["calling"] < STUCK_SENSOR_CALLING_TIME)
+                or self._is_recent(self._trv_proven.get(key), now)
+            ):
+                continue
+            _LOGGER.error(
+                "Zone %s / room %s: the temperature of %s hasn't changed in %d hours of heating; not "
+                "using it until it does", *key, STUCK_SENSOR_TIME.total_seconds() // 3600,
+            )
+            self._trv_stuck[key] = held["value"]
+            del self._trv_reading_held[key]
 
     async def _send_trv_setpoints(self, zone_id: str, zone_data: dict, trv_commands: list[dict]) -> None:
         """Send the zone's TRV setpoints, then read back what each TRV shows.
@@ -709,9 +1122,15 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         """
         allow_raise = bool(zone_data["heating_demand"] or zone_data.get("heat_flowing"))
         for command in trv_commands:
-            await self.trv_manager.set_trv_temperatures(
-                zone_id, allow_raise=allow_raise, **command,
-            )
+            key = (zone_id, command["room_id"], "trvs")
+            try:
+                await self.trv_manager.set_trv_temperatures(
+                    zone_id, allow_raise=allow_raise, **command,
+                )
+            except Exception:
+                self._log_failure(key, f"Setting the TRVs of {zone_id} / {command['room_id']}")
+            else:
+                self._failures.pop(key, None)
         rooms = self.config.get("zones", {}).get(zone_id, {}).get(CONF_ROOMS, {})
         for room_id, room_data in zone_data["rooms"].items():
             room_data["trv_offset_info"] = await self.trv_manager.get_trv_offset_info(
@@ -811,10 +1230,10 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                         continue
                     if sensor.get("temperature"):
                         references.setdefault(sensor["temperature"], f"temperature sensor in {where}")
-                    if sensor.get("last_seen"):
+                    if isinstance(sensor.get("last_seen"), str):
                         references.setdefault(sensor["last_seen"], f"last seen sensor in {where}")
 
-        problems = []
+        problems = list(self.ignored_entities)
         for entity_id, label in references.items():
             registry_entry = ent_reg.async_get(entity_id)
             if registry_entry is not None and registry_entry.disabled:
@@ -830,21 +1249,154 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         for entity_id in set(self._missing_since) - set(references):
             del self._missing_since[entity_id]
 
+        self._update_issue(MISSING_ENTITIES_ISSUE, "entities", problems)
+
+    @callback
+    def _update_issue(self, issue_id: str, placeholder: str, problems: list[str], **placeholders: str) -> None:
+        """Raise (or update) a repair issue listing these problems, or clear it if there are none."""
         if problems:
             ir.async_create_issue(
                 self.hass,
                 DOMAIN,
-                MISSING_ENTITIES_ISSUE,
+                issue_id,
                 is_fixable=False,
                 is_persistent=False,
                 severity=ir.IssueSeverity.WARNING,
-                translation_key=MISSING_ENTITIES_ISSUE,
-                translation_placeholders={"entities": "\n".join(sorted(problems))},
+                translation_key=issue_id,
+                translation_placeholders={placeholder: "\n".join(sorted(problems)), **placeholders},
             )
-            self._missing_issue_active = True
-        elif self._missing_issue_active:
-            ir.async_delete_issue(self.hass, DOMAIN, MISSING_ENTITIES_ISSUE)
-            self._missing_issue_active = False
+            self._active_issues.add(issue_id)
+        elif issue_id in self._active_issues:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            self._active_issues.discard(issue_id)
+
+    @callback
+    def _async_check_trv_problems(self, result: dict) -> None:
+        """Raise a repair issue for TRVs that are offline or don't do as they're told.
+
+        Nothing else would say so: the room just gets colder while the boiler runs.
+        """
+        now = dt_util.utcnow()
+        problems = []
+        seen = set()
+        for zone_id, zone_data in result.items():
+            if zone_data["monitoring_only"]:
+                continue
+            for room_id, room_data in zone_data["rooms"].items():
+                for trv_id in room_data["trvs"]:
+                    known = self._trv_problems.get(trv_id)
+                    state = self.hass.states.get(trv_id)
+                    if state is not None and state.state == "unavailable":
+                        reason = "unavailable"
+                    elif trv_id in self.trv_controller.undelivered:
+                        reason = "not taking commands"
+                    elif trv_id in self.trv_controller.held:
+                        # Not being told anything now, so no news of whether it would do
+                        # it. One that was reported stays so while nothing about it has changed
+                        reason = self.trv_controller.not_following(trv_id)
+                        if known is None or reason != known[1]:
+                            continue
+                    elif (reason := self.trv_controller.not_following(trv_id)) is not None:
+                        pass
+                    elif (zone_id, room_id, trv_id) in self._trv_stuck:
+                        reason = "its temperature reading is stuck"
+                    elif (
+                        state is not None and not room_data["sensors"]
+                        and state.attributes.get("current_temperature") is not None
+                        and now - state_last_reported(state) >= TRV_SILENT_TIME_NO_SENSORS
+                    ):
+                        reason = "hasn't reported for a day, and its room has no other sensor"
+                    else:
+                        continue
+                    seen.add(trv_id)
+                    since = known[0] if known else now
+                    self._trv_problems[trv_id] = (since, reason)
+                    if now - since >= TRV_PROBLEM_GRACE:
+                        problems.append(f"- {trv_id} ({zone_data['name']} / {room_data['name']}): {reason}")
+        for trv_id in set(self._trv_problems) - seen:
+            del self._trv_problems[trv_id]
+        self._update_issue(TRV_PROBLEMS_ISSUE, "trvs", problems)
+
+    @callback
+    def _async_check_not_warming(self, result: dict) -> None:
+        """Raise a repair issue for rooms that stay cold although they're heated for hours: a
+        valve that's stuck shut, a sensor in the wrong place, radiators that can't keep up.
+        The boiler may be running all day for them."""
+        now = dt_util.utcnow()
+        problems = []
+        seen = set()
+        for zone_id, zone_data in result.items():
+            for room_id, room_data in zone_data["rooms"].items():
+                temp, target = room_data["control_temperature"], room_data["target_temperature"]
+                if temp is None or target is None or not room_data["needs_heating"]:
+                    continue
+                key = (zone_id, room_id)
+                seen.add(key)
+                warming = self._warming.get(key)
+                if warming is None or temp >= warming["lowest"] + NOT_WARMING_RISE:
+                    self._warming[key] = {"lowest": temp, "heated": timedelta(0), "checked": now}
+                    continue
+                if room_data.get("heated"):
+                    warming["heated"] += max(timedelta(0), min(now - warming["checked"], MAX_UPDATE_GAP))
+                warming["checked"] = now
+                warming["lowest"] = min(warming["lowest"], temp)
+                if warming["heated"] >= NOT_WARMING_TIME and target - temp >= NOT_WARMING_DEFICIT:
+                    problems.append(
+                        f"- {zone_data['name']} / {room_data['name']}: {temp:.1f} °C, target {target:.1f} °C"
+                    )
+        for key in set(self._warming) - seen:
+            del self._warming[key]
+        self._update_issue(NOT_WARMING_ISSUE, "rooms", problems)
+
+    @callback
+    def _async_check_disagreement(self, result: dict) -> None:
+        """Raise a repair issue for rooms whose readings are far apart: one of them is wrong,
+        and the room may be freezing or overheating for it."""
+        now = dt_util.utcnow()
+        problems = []
+        seen = set()
+        for zone_id, zone_data in result.items():
+            if zone_data["monitoring_only"]:
+                continue
+            for room_id, room_data in zone_data["rooms"].items():
+                values = [s["value"] for s in room_data["sensors_status"] if s.get("status") == "active"]
+                temp, trv = room_data["temperature"], room_data["trv_temperature"]
+                # With three or more sensors the median copes with an odd one
+                if len(values) == 2 and abs(values[0] - values[1]) >= SENSORS_APART:
+                    what = f"its sensors read {min(values):.1f} and {max(values):.1f} °C"
+                elif (
+                    values and trv is not None and temp - trv >= TRV_COLDER
+                    and not any((zone_id, room_id, trv_id) in self._trv_stuck for trv_id in room_data["trvs"])
+                ):
+                    what = f"its sensor reads {temp:.1f} °C but its TRVs {trv:.1f} °C"
+                else:
+                    continue
+                key = (zone_id, room_id)
+                seen.add(key)
+                if now - self._disagree_since.setdefault(key, now) >= DISAGREEMENT_GRACE:
+                    problems.append(f"- {zone_data['name']} / {room_data['name']}: {what}")
+        for key in set(self._disagree_since) - seen:
+            del self._disagree_since[key]
+        self._update_issue(DISAGREEMENT_ISSUE, "rooms", problems)
+
+    @callback
+    def _async_check_boiler_automation(self) -> None:
+        """Raise a repair issue if an automation follows climate.heating_manager (as in the
+        documentation) but this installation's whole-house entity has another id, as with
+        some set up from YAML: the boiler would never come on."""
+        entity_id = er.async_get(self.hass).async_get_entity_id("climate", DOMAIN, GLOBAL_UNIQUE_ID)
+        automations: list[str] = []
+        if (
+            entity_id is not None and entity_id != DEFAULT_GLOBAL_ENTITY
+            and self.hass.states.get(DEFAULT_GLOBAL_ENTITY) is None
+            and "automation" in self.hass.config.components
+        ):
+            from homeassistant.components.automation import automations_with_entity
+
+            automations = [f"- {a}" for a in automations_with_entity(self.hass, DEFAULT_GLOBAL_ENTITY)]
+        self._update_issue(
+            BOILER_AUTOMATION_ISSUE, "automations", automations, entity_id=entity_id or "",
+        )
 
     @callback
     def _async_check_sensor_problems(self, result: dict) -> None:
@@ -862,10 +1414,22 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 continue
             for room_id, room_data in zone_data["rooms"].items():
                 source = room_data["temperature_source"]
-                if room_data["watchdog"]:
-                    reason = "sensor stale or stuck, so its TRVs are held at minimum"
+                if room_data["failed"]:
+                    reason = "an unexpected error stops it being controlled (see the log)"
+                elif room_data["held"]:
+                    reason = "sensor stale or stuck and no TRV temperature, so it's only heated against frost"
+                elif room_data["watchdog"]:
+                    if (
+                        source == "local_sensors"
+                        and abs(room_data["control_temperature"] - room_data["temperature"]) <= SENSOR_AGREES
+                    ):
+                        # Its TRVs say about the same: most likely the room is just holding steady
+                        continue
+                    reason = "sensor stale or stuck, using its TRVs' own temperature"
                 elif room_data["temperature"] is None:
                     reason = "no temperature, so it can't call for heat"
+                    if self.failsafe_minutes and room_data["trvs"]:
+                        reason += f" (failsafe: heating {self.failsafe_minutes} minutes an hour if its zone has none)"
                 elif room_data["sensors"] and source not in ("local_sensors", "restored"):
                     reason = {
                         "zone_average": "no recent reading, using the zone's average",
@@ -881,21 +1445,31 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         for key in set(self._sensor_problem_since) - seen:
             del self._sensor_problem_since[key]
 
-        if problems:
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                SENSOR_PROBLEMS_ISSUE,
-                is_fixable=False,
-                is_persistent=False,
-                severity=ir.IssueSeverity.WARNING,
-                translation_key=SENSOR_PROBLEMS_ISSUE,
-                translation_placeholders={"rooms": "\n".join(sorted(problems))},
-            )
-            self._sensor_issue_active = True
-        elif self._sensor_issue_active:
-            ir.async_delete_issue(self.hass, DOMAIN, SENSOR_PROBLEMS_ISSUE)
-            self._sensor_issue_active = False
+        self._update_issue(SENSOR_PROBLEMS_ISSUE, "rooms", problems)
+
+    @asynccontextmanager
+    async def batch_changes(self) -> AsyncIterator[None]:
+        """Make several changes as one: saved and acted on once, when they're all made.
+
+        Acting on each would show the boiler states nobody asked for, such as a warm
+        room's old target between the end of a boost and the new temperature.
+        """
+        self._batch_depth += 1
+        try:
+            yield
+        finally:
+            self._batch_depth -= 1
+            if not self._batch_depth and self._batch_changed:
+                self._batch_changed = False
+                await self._changed()
+
+    async def _changed(self) -> None:
+        """Something was changed by the user: save it and act on it."""
+        if self._batch_depth:
+            self._batch_changed = True
+            return
+        await self._save_state()
+        await self.async_request_refresh()
 
     def is_room_off(self, zone_id: str, room_id: str) -> bool:
         """Whether the user has switched this room off."""
@@ -913,8 +1487,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         if not rooms:
             self.rooms_off.pop(zone_id, None)
         _LOGGER.info("Room %s/%s switched %s", zone_id, room_id, "off" if off else "on")
-        await self._save_state()
-        await self.async_request_refresh()
+        await self._changed()
 
     async def set_boost(
         self,
@@ -951,8 +1524,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             del self.manual_room_temp[zone_id][room_id]
             if not self.manual_room_temp[zone_id]:
                 del self.manual_room_temp[zone_id]
-        await self._save_state()
-        await self.async_request_refresh()
+        await self._changed()
 
     def get_boost_duration(self, zone_id: str, room_id: str) -> int:
         """The room's boost duration in minutes: its own, else the integration's."""
@@ -970,29 +1542,25 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
     ) -> None:
         """Update the target temperature of an active boost without changing its end time."""
         if self.boost_manager.update_temperature(zone_id, room_id, temperature):
-            await self._save_state()
-            await self.async_request_refresh()
+            await self._changed()
 
     async def clear_boost(self, zone_id: str, room_id: str) -> None:
         """Clear boost mode for a room."""
         if self.boost_manager.clear_boost(zone_id, room_id):
-            await self._save_state()
-            await self.async_request_refresh()
+            await self._changed()
 
     async def set_away_mode(self, enabled: bool) -> None:
         """Set away mode."""
         self.away_mode = enabled
         _LOGGER.info("Away mode %s", "enabled" if enabled else "disabled")
-        await self._save_state()
-        await self.async_request_refresh()
+        await self._changed()
 
     async def clear_manual_zone_temperature(self, zone_id: str) -> None:
         """Clear manual temperature override for a zone, reverting to schedule."""
         if zone_id in self.manual_zone_temp:
             del self.manual_zone_temp[zone_id]
             _LOGGER.info("Manual temperature cleared for zone %s", zone_id)
-            await self._save_state()
-            await self.async_request_refresh()
+            await self._changed()
 
     async def set_manual_room_temperature(
         self, zone_id: str, room_id: str, temperature: float
@@ -1006,19 +1574,10 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             _LOGGER.error("Room %s not found in zone %s", room_id, zone_id)
             return
 
-        zone_config = zones[zone_id]
-        current_time = dt_util.now()
-        current_scheduled_temp = self.schedule_manager.get_scheduled_temperature(
-            zone_config, current_time
-        )
-
         if zone_id not in self.manual_room_temp:
             self.manual_room_temp[zone_id] = {}
 
-        self.manual_room_temp[zone_id][room_id] = {
-            "temperature": temperature,
-            "last_scheduled_temp": current_scheduled_temp,
-        }
+        self.manual_room_temp[zone_id][room_id] = self._override(zones[zone_id], temperature)
 
         _LOGGER.info(
             "Manual room temperature set for %s/%s: %.1f°C (until schedule changes)",
@@ -1026,8 +1585,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             room_id,
             temperature,
         )
-        await self._save_state()
-        await self.async_request_refresh()
+        await self._changed()
 
     async def clear_manual_room_temperature(self, zone_id: str, room_id: str) -> None:
         """Clear manual room temperature override, reverting to zone override or schedule."""
@@ -1036,8 +1594,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             if not self.manual_room_temp[zone_id]:
                 del self.manual_room_temp[zone_id]
             _LOGGER.info("Manual room temperature cleared for %s/%s", zone_id, room_id)
-            await self._save_state()
-            await self.async_request_refresh()
+            await self._changed()
 
     async def skip_to_next(self, zone_id: str, room_id: str | None = None) -> None:
         """Go to the next scheduled temperature now, for a room or a whole zone.
@@ -1063,7 +1620,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             raise ServiceValidationError(f"{zone_config.get('name', zone_id)} has no schedule change to skip to")
         next_temp = upcoming[0][1]
         scheduled = self.schedule_manager.get_scheduled_temperature(zone_config, now)
-        override = {"temperature": next_temp, "last_scheduled_temp": scheduled, "skip": True}
+        override = self._override(zone_config, next_temp, skip=True)
 
         if room_id is None:
             current = self.manual_zone_temp.get(zone_id, {})
@@ -1085,8 +1642,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 "Room %s/%s skipped to its next scheduled temperature, %.1f°C",
                 zone_id, room_id, override["temperature"],
             )
-        await self._save_state()
-        await self.async_request_refresh()
+        await self._changed()
 
     @staticmethod
     def _override_info(override: dict | None) -> dict[str, Any]:
@@ -1133,14 +1689,11 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         now = dt_util.now()
         scheduled = self.schedule_manager.get_scheduled_temperature(zone_config, now)
         room_config = zone_config[CONF_ROOMS][room_id]
-        self.manual_room_temp.setdefault(zone_id, {})[room_id] = {
-            "temperature": self._apply_room_offset(zone_id, room_id, room_config, scheduled),
-            "last_scheduled_temp": scheduled,
-            "follow_schedule": True,
-        }
+        self.manual_room_temp.setdefault(zone_id, {})[room_id] = self._override(
+            zone_config, self._apply_room_offset(zone_id, room_id, room_config, scheduled), follow_schedule=True,
+        )
         _LOGGER.info("Room %s/%s follows the schedule, not its zone's override", zone_id, room_id)
-        await self._save_state()
-        await self.async_request_refresh()
+        await self._changed()
 
     def is_skipped(self, zone_id: str, room_id: str | None = None) -> bool:
         """Skipped to the next scheduled temperature: the room's own override, else
@@ -1160,24 +1713,14 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             _LOGGER.error("Zone %s not found", zone_id)
             return
 
-        zone_config = zones[zone_id]
-        current_time = dt_util.now()
-        current_scheduled_temp = self.schedule_manager.get_scheduled_temperature(
-            zone_config, current_time
-        )
-
-        self.manual_zone_temp[zone_id] = {
-            "temperature": temperature,
-            "last_scheduled_temp": current_scheduled_temp,
-        }
+        self.manual_zone_temp[zone_id] = self._override(zones[zone_id], temperature)
 
         _LOGGER.info(
             "Manual temperature set for zone %s: %.1f°C (until schedule changes)",
             zone_id,
             temperature,
         )
-        await self._save_state()
-        await self.async_request_refresh()
+        await self._changed()
 
     @staticmethod
     def _migrate_storage_data(data: dict) -> dict:
@@ -1188,10 +1731,10 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         HeatingLogic.restore_state handles this transparently, but we record the
         migration so that _save_state immediately writes the new schema.
         """
-        stored_version = data.get("version", 1)
-        if stored_version < 2:
+        stored_version = as_number(data.get("version", 1))
+        if stored_version is None or stored_version < 2:
             _LOGGER.info(
-                "Migrating heating manager storage from v%d to v%d",
+                "Migrating heating manager storage from v%s to v%d",
                 stored_version,
                 STORAGE_VERSION,
             )
@@ -1201,58 +1744,159 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         return data
 
     async def _load_state(self) -> None:
-        """Load persistent state from storage."""
-        data = await self._store.async_load()
+        """Load persistent state from storage.
 
+        Whatever can't be used is left out: without heating, a lost setting matters little.
+        """
+        try:
+            data = as_dict(await self._store.async_load())
+        except Exception:
+            _LOGGER.exception("Could not read the saved state; starting without it")
+            data = {}
         if data:
             data = self._migrate_storage_data(data)
-
-            self.away_mode = data.get("away_mode", False)
-            self.manual_zone_temp = data.get("manual_zone_temp", {})
-            self.manual_room_temp = data.get("manual_room_temp", {})
-            self.rooms_off = data.get("rooms_off", {})
-            self.temperature_manager.restore_values(data.get("last_sensor_values"))
-            # Rooms deleted since the last save don't keep a boost duration
             zones = self.config.get("zones", {})
-            self.boost_durations = {
-                zone_id: kept
-                for zone_id, durations in (data.get("boost_durations") or {}).items()
-                if (kept := {
-                    room_id: minutes for room_id, minutes in durations.items()
-                    if room_id in zones.get(zone_id, {}).get("rooms", {})
-                })
-            }
 
-            # Restore boost state (only if not expired)
-            stored_boost = data.get("boost_state", {})
-            self.boost_manager.restore_state(stored_boost)
+            def restore_settings() -> None:
+                self.away_mode = data.get("away_mode") is True
+                self.rooms_off = {
+                    zone_id: [room_id for room_id in rooms if isinstance(room_id, str)]
+                    for zone_id, rooms in as_dict(data.get("rooms_off")).items() if isinstance(rooms, list)
+                }
 
-            # Restore room heating state
-            stored_heating_state = data.get("room_heating_state", {})
-            self.heating_logic.restore_state(stored_heating_state)
+            def restore_overrides() -> None:
+                self.manual_zone_temp = {
+                    zone_id: override for zone_id, value in as_dict(data.get("manual_zone_temp")).items()
+                    if (override := clean_override(value)) is not None
+                }
+                self.manual_room_temp = clean_rooms(data.get("manual_room_temp"), clean_override)
+                for override in (
+                    *self.manual_zone_temp.values(),
+                    *(o for rooms in self.manual_room_temp.values() for o in rooms.values()),
+                ):
+                    override["ends"] = as_number(override.get("ends"))
 
-            # Restore TRV offset history
-            trv_offset_history = data.get("trv_offset_history", {})
-            self.trv_controller.restore_offset_history(trv_offset_history)
+            def restore_boost_durations() -> None:
+                def clean(minutes: Any) -> int | None:
+                    number = as_number(minutes)
+                    return None if number is None else int(min(max(number, MIN_BOOST_DURATION), MAX_BOOST_DURATION))
+
+                # Rooms deleted since the last save don't keep a boost duration
+                self.boost_durations = {
+                    zone_id: kept
+                    for zone_id, durations in clean_rooms(data.get("boost_durations"), clean).items()
+                    if (kept := {
+                        room_id: minutes for room_id, minutes in durations.items()
+                        if room_id in zones.get(zone_id, {}).get("rooms", {})
+                    })
+                }
+
+            # Rooms deleted since the last save: a new room given the same id mustn't start
+            # switched off, or with the old one's overrides and learned offsets
+            for key in (
+                "rooms_off", "manual_room_temp", "boost_state", "trv_offset_history",
+            ):
+                self._restore(key.replace("_", " "), lambda key=key: self._drop_deleted_rooms(data, key))
+            self._restore("rooms switched off and away mode", restore_settings)
+            self._restore("manual temperatures", restore_overrides)
+            self._restore("boost durations", restore_boost_durations)
+            self._restore("doubted sensors", lambda: self._restore_doubts(as_dict(data.get("doubts"))))
+            self._restore(
+                "sensor readings", lambda: self.temperature_manager.restore_values(data.get("last_sensor_values"))
+            )
+            self._restore("boosts", lambda: self.boost_manager.restore_state(data.get("boost_state")))
+            self._restore(
+                "heating state",
+                lambda: self.heating_logic.restore_state(as_dict(data.get("room_heating_state"))),
+            )
             # trv_offset_by_heat (3.5-3.13: TRV offsets while heated / not, for
             # comparison only) is no longer used and drops out on the next save
-
-            # Restore analytics history (if analytics enabled)
+            self._restore(
+                "TRV offsets",
+                lambda: self.trv_controller.restore_offset_history(as_dict(data.get("trv_offset_history"))),
+            )
             if self.heating_analytics is not None:
-                analytics_history = data.get("analytics_history", {})
-                self.heating_analytics.restore_history(analytics_history)
+                self._restore(
+                    "analytics", lambda: self.heating_analytics.restore_history(data.get("analytics_history", {}))
+                )
 
         if self.heating_analytics is not None:
             # Rooms deleted since the last save don't keep a log
-            zones = self.config.get("zones", {})
-            self.heating_analytics.restore_log(
-                await self._log_store.async_load(),
-                keep={
-                    zone_id: set(rooms)
-                    for zone_id, zone in zones.items()
-                    if isinstance(zone, dict) and isinstance(rooms := zone.get("rooms"), dict)
-                },
-            )
+            keep = {
+                zone_id: set(rooms)
+                for zone_id, zone in self.config.get("zones", {}).items()
+                if isinstance(zone, dict) and isinstance(rooms := zone.get("rooms"), dict)
+            }
+            try:
+                log = await self._log_store.async_load()
+            except Exception:
+                _LOGGER.exception("Could not read the saved analytics log; starting without it")
+            else:
+                self._restore("analytics log", lambda: self.heating_analytics.restore_log(log, keep=keep))
+
+    def _room_devices(self, zone_id: str, room_id: str) -> list[str]:
+        """The room's sensors and TRVs, to tell whether they've been changed."""
+        zone = as_dict(self.config.get("zones", {}).get(zone_id))
+        room = as_dict(as_dict(zone.get(CONF_ROOMS)).get(room_id))
+        return sorted([*self.temperature_manager.get_sensor_entity_ids(room), *(room.get("trvs") or [])])
+
+    def _restore_doubts(self, stored: dict) -> None:
+        """Carry on doubting the sensors and TRVs that were stuck before the restart."""
+        def entries(name: str, length: int) -> list:
+            return [
+                (tuple(entry[:-1]), entry[-1])
+                for entry in (stored.get(name) if isinstance(stored.get(name), list) else [])
+                if isinstance(entry, list) and len(entry) == length
+                and all(isinstance(part, str) for part in entry[:-1])
+                and entry[1] in as_dict(as_dict(self.config.get("zones", {}).get(entry[0])).get(CONF_ROOMS))
+            ]
+
+        for key, fault in entries("sensors", 3):
+            fault = as_dict(fault)
+            if fault.get("devices") != self._room_devices(*key):
+                continue        # about sensors or TRVs that have been replaced since
+            value = as_number(fault.get("value"))
+            if fault.get("reason") == "sensors_stale" or (fault.get("reason") == "sensor_stuck" and value is not None):
+                self.watchdog_faults[key] = {
+                    "reason": fault["reason"], "value": value, "source": str(fault.get("source")),
+                    "devices": fault["devices"],
+                }
+        for key, value in entries("trvs", 4):
+            if as_number(value) is not None:
+                self._trv_stuck[key] = value
+        for key, moved in entries("moved", 3):
+            moved = as_dict(moved)
+            if moved.get("devices") != self._room_devices(*key):
+                continue
+            since = dt_util.parse_datetime(moved["since"]) if isinstance(moved.get("since"), str) else None
+            if as_number(moved.get("value")) is not None and since is not None and since.tzinfo is not None:
+                self._sensor_moved[key] = {
+                    "value": moved["value"], "since": since, "devices": moved["devices"],
+                    "offsets": {
+                        trv_id: offset for trv_id, offset in as_dict(moved.get("offsets")).items()
+                        if as_number(offset) is not None
+                    },
+                }
+
+    def _drop_deleted_rooms(self, data: dict, key: str) -> None:
+        zones = self.config.get("zones", {})
+        for zone_id, stored in as_dict(data.get(key)).items():
+            zone = zones.get(zone_id)
+            rooms = zone.get(CONF_ROOMS) if isinstance(zone, dict) else None
+            if not isinstance(rooms, dict):
+                rooms = {}
+            if isinstance(stored, dict):
+                data[key][zone_id] = {room_id: value for room_id, value in stored.items() if room_id in rooms}
+            elif isinstance(stored, list):
+                data[key][zone_id] = [room_id for room_id in stored if room_id in rooms]
+
+    @staticmethod
+    def _restore(what: str, restore: Callable[[], None]) -> None:
+        """Restore one part of the saved state; if it can't be used, start without it."""
+        try:
+            restore()
+        except Exception:
+            _LOGGER.exception("The saved %s can't be used; starting without them", what)
 
     async def async_save_state(self) -> None:
         """Save persistent state to storage now."""
@@ -1284,6 +1928,15 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             "boost_durations": self.boost_durations,
             "room_heating_state": self.heating_logic.get_state_for_storage(),
             "trv_offset_history": self.trv_controller.get_offset_history_for_storage(),
+            # What the watchdog has found out: a restart mustn't mean finding out again
+            "doubts": {
+                "sensors": [[*key, fault] for key, fault in self.watchdog_faults.items()],
+                "trvs": [[*key, value] for key, value in self._trv_stuck.items()],
+                "moved": [
+                    [*key, {**moved, "since": moved["since"].isoformat()}]
+                    for key, moved in self._sensor_moved.items()
+                ],
+            },
         }
 
         # Add analytics history if enabled

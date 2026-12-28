@@ -1,6 +1,7 @@
 """Boost mode management for Heating Manager."""
 from datetime import datetime, timedelta
 import logging
+from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
@@ -10,8 +11,12 @@ from .const import (
     CONF_SENSORS,
     CONF_ZONES,
     DEFAULT_BOOST_TEMP_INCREASE,
+    MAX_BOOST_DURATION,
     MAX_BOOST_TEMP,
+    MIN_BOOST_DURATION,
+    MIN_TARGET_TEMP,
 )
+from .stored_state import as_number, clean_rooms
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,7 +36,11 @@ class BoostManager:
             return
         if room_id not in self.boost_state[zone_id]:
             return
-        if current_time > self.boost_state[zone_id][room_id]["end_time"]:
+        boost = self.boost_state[zone_id][room_id]
+        # More time left than it was set for: the clock has been put back, so when it
+        # should end isn't known
+        left = boost["end_time"] - current_time
+        if left < timedelta(0) or left > timedelta(minutes=boost["duration"] + 1):
             del self.boost_state[zone_id][room_id]
             if not self.boost_state[zone_id]:
                 del self.boost_state[zone_id]
@@ -209,14 +218,21 @@ class BoostManager:
         """
         current_time = dt_util.utcnow()
 
-        for zone_id, rooms in stored_boost.items():
-            for room_id, boost_info in rooms.items():
-                end_time = dt_util.parse_datetime(boost_info["end_time"])
-                if end_time and end_time > current_time:
-                    if zone_id not in self.boost_state:
-                        self.boost_state[zone_id] = {}
-                    self.boost_state[zone_id][room_id] = {
-                        "temperature": boost_info["temperature"],
-                        "end_time": end_time,
-                        "duration": boost_info["duration"],
-                    }
+        def clean(boost_info: Any) -> dict | None:
+            if not isinstance(boost_info, dict) or not isinstance(boost_info.get("end_time"), str):
+                return None
+            temperature = as_number(boost_info.get("temperature"))
+            end_time = dt_util.parse_datetime(boost_info["end_time"])
+            if (
+                temperature is None or not MIN_TARGET_TEMP - 1 <= temperature <= MAX_BOOST_TEMP
+                or end_time is None or end_time.tzinfo is None or end_time <= current_time
+            ):
+                return None
+            duration = as_number(boost_info.get("duration")) or self.boost_duration
+            return {
+                "temperature": temperature,
+                "end_time": end_time,
+                "duration": min(max(duration, MIN_BOOST_DURATION), MAX_BOOST_DURATION),
+            }
+
+        self.boost_state = clean_rooms(stored_boost, clean)

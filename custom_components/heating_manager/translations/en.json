@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Set up Heating Manager",
-        "description": "Name your first heating zone (an area on one heating circuit, e.g. Downstairs). It starts with a 06:30–22:00 schedule at 19°C.\n\nThen open the zone (its cog on the integration page) to add rooms with their TRVs and temperature sensors, and use **Add zone** for more zones. Configure opens settings.",
+        "description": "Name your first heating zone (an area on one heating circuit, e.g. Downstairs). It starts at 19 °C from 06:30, and at 22:00 drops to **7 °C** for the night: change that in the zone's schedule if you want it warmer.\n\nThen open the zone (its cog on the integration page) to add rooms with their TRVs and temperature sensors, and use **Add zone** for more zones. Configure opens settings.",
         "data": {
           "name": "Zone name"
         }
@@ -37,8 +37,8 @@
               "frost_protection_temp": "Away / frost protection temperature"
             },
             "data_description": {
-              "minimum_temp": "Target for a day with no schedule changes, and for zones without a schedule. New zones also use it for their default 22:00 change.",
-              "frost_protection_temp": "Target for every room while away mode is on."
+              "minimum_temp": "Target for a day with no schedule changes, and for zones without a schedule. New zones also drop to it at 22:00, so at 7 °C rooms get cold overnight unless you change the zone's schedule.",
+              "frost_protection_temp": "Target for every room while away mode is on. At any time, a room this cold is heated whatever its zone's demand mode, unless its own target is lower."
             }
           },
           "heating_demand": {
@@ -61,8 +61,8 @@
             },
             "data_description": {
               "min_boiler_on_time": "Once a zone (and the global entity) starts calling for heat, keep calling for at least this long. Protects the boiler from short-cycling. 0 = off.",
-              "min_boiler_off_time": "Once heat demand stops, wait at least this long before calling for heat again. 0 = off.",
-              "max_heating_duration": "Once a zone has called for heat continuously this long, rooms keeping it calling with a faulty sensor (stale, or a reading that hasn't changed for 2 hours) are held at minimum until the sensor works again. Rooms that are just slow to warm keep heating. 0 = off."
+              "min_boiler_off_time": "Once heat demand stops, wait at least this long before calling for heat again. 5 minutes on and off suits most gas boilers; 10 or more is better for oil boilers and heat pumps. 0 = off.",
+              "max_heating_duration": "Once a zone has called for heat continuously this long, rooms keeping it calling with a faulty sensor (stale, or a reading that hasn't changed for 2 hours of heating) are heated by their TRVs' own temperature instead, until the sensor works again. Without that, they're only heated against frost. Rooms that are just slow to warm carry on. 0 = off."
             },
             "description": "Stop the boiler short-cycling. 0 = off."
           },
@@ -70,11 +70,15 @@
             "name": "Sensors",
             "data": {
               "fallback_mode": "When a room's sensors are unavailable",
-              "outdoor_temperature": "Outdoor temperature"
+              "sensor_timeout": "Sensor timeout",
+              "outdoor_temperature": "Outdoor temperature",
+              "failsafe_minutes": "Failsafe heating per hour"
             },
             "data_description": {
-              "fallback_mode": "Used when a room has no sensor reading from the last 30 minutes.",
-              "outdoor_temperature": "Optional. A temperature sensor or weather entity for the outside temperature, shared by all rooms. Lets analytics learn how quickly each room loses heat to the outside, so cooling estimates follow the weather."
+              "fallback_mode": "Used when none of a room's sensors has reported within the sensor timeout.",
+              "sensor_timeout": "A sensor that hasn't reported for this long isn't used. Raise it if your sensors report less often. Home Assistant doesn't show that an MQTT sensor repeated the same reading, so pair those with their last seen entity, or keep this at 2 hours or more.",
+              "outdoor_temperature": "Optional. A temperature sensor or weather entity for the outside temperature, shared by all rooms. Lets analytics learn how quickly each room loses heat to the outside, so cooling estimates follow the weather.",
+              "failsafe_minutes": "If every sensor and TRV in a zone goes offline, call for heat this many minutes of each hour (15 is a good start), as a backstop against freezing. Not when the outdoor temperature is known to be 12 °C or more. 0 = off: no temperature, no heat."
             }
           },
           "boost": {
@@ -174,7 +178,7 @@
             "monitoring_only": "Monitoring only"
           },
           "data_description": {
-            "rooms": "Each room's TRVs, temperature sensors and offset. TRVs are set automatically and each can belong to one room only. With three or more sensors the median is used, so one odd sensor can't skew the room; without sensors the room uses its TRVs' temperature. The offset runs the room warmer (+) or cooler (−) than the schedule.",
+            "rooms": "Each room's TRVs, temperature sensors and offset. TRVs are set automatically and each can belong to one room only. With three or more sensors the median is used, so one odd sensor can't skew the room; without sensors the room uses its TRVs' temperature, which usually reads 2 to 4 °C warm, so give it an offset of about +3. The offset runs the room warmer (+) or cooler (−) than the schedule.",
             "heating_demand_mode": "When this zone calls for heat. Its climate entity shows 'heating' then, for your boiler automation.",
             "monitoring_only": "Show this zone's room temperatures without heating: it never calls for heat and its TRVs, if any, are left alone."
           },
@@ -203,7 +207,7 @@
             "monitoring_only": "Monitoring only"
           },
           "data_description": {
-            "rooms": "Each room's TRVs, temperature sensors and offset. TRVs are set automatically and each can belong to one room only. With three or more sensors the median is used, so one odd sensor can't skew the room; without sensors the room uses its TRVs' temperature. The offset runs the room warmer (+) or cooler (−) than the schedule.",
+            "rooms": "Each room's TRVs, temperature sensors and offset. TRVs are set automatically and each can belong to one room only. With three or more sensors the median is used, so one odd sensor can't skew the room; without sensors the room uses its TRVs' temperature, which usually reads 2 to 4 °C warm, so give it an offset of about +3. The offset runs the room warmer (+) or cooler (−) than the schedule.",
             "heating_demand_mode": "When this zone calls for heat. Its climate entity shows 'heating' then, for your boiler automation.",
             "monitoring_only": "Show this zone's room temperatures without heating: it never calls for heat and its TRVs, if any, are left alone."
           },
@@ -263,11 +267,12 @@
       "error": {
         "name_required": "Please enter a name.",
         "name_in_use": "Another zone already has this name.",
-        "invalid_time": "Enter valid start and end times for every period.",
+        "invalid_time": "Enter a valid time and temperature for every change.",
         "room_name_required": "Every room needs a name.",
         "room_name_in_use": "Two rooms are called {room}. Room names in a zone must be different.",
         "room_empty": "{room} has no TRVs or temperature sensors. Add at least one.",
         "trv_in_use": "Already used by another room: {trv_conflict}. A TRV can only belong to one room.",
+        "own_entity": "{own_entities}: this is one of Heating Manager's own entities. Choose the TRV, sensor or boiler itself.",
         "duplicate_time": "Two changes are at the same time ({duplicate}). Give each change its own time."
       },
       "abort": {
@@ -323,12 +328,32 @@
       "description": "Your Heating Manager configuration has been imported and is now managed in the UI (Settings → Devices & services → Heating Manager). Changes to the YAML are no longer used.\n\nRemove the `heating_manager:` entry from configuration.yaml and delete {config_file}, then restart Home Assistant."
     },
     "missing_entities": {
-      "title": "Heating Manager can't find some entities",
-      "description": "These entities are used by Heating Manager but are missing or disabled, so the rooms they belong to aren't fully controlled:\n\n{entities}\n\nIf you renamed or replaced a device, update its room in the zone's form (the zone's ⚙ in Settings → Devices & services → Heating Manager). If the device is offline or its integration failed to load, this notice clears by itself once it's back."
+      "title": "Heating Manager can't use some entities",
+      "description": "These entities are used by Heating Manager but are missing, disabled or can't be used, so the rooms they belong to aren't fully controlled:\n\n{entities}\n\nIf you renamed or replaced a device, update its room in the zone's form (the zone's ⚙ in Settings → Devices & services → Heating Manager). If the device is offline or its integration failed to load, this notice clears by itself once it's back."
     },
     "sensor_problems": {
       "title": "Heating Manager has rooms without a working temperature sensor",
       "description": "These rooms may be too cold or too warm:\n\n{rooms}\n\nCheck each room's sensor (battery, signal, integration). This notice clears by itself once it's working again."
+    },
+    "trv_problems": {
+      "title": "Heating Manager can't control some TRVs",
+      "description": "For 30 minutes, these TRVs have been offline or haven't done what they were told. Their rooms may be too cold or too warm, and the boiler may run for them without warming them:\n\n{trvs}\n\nCheck each TRV's battery, signal, mode (it should be on heat) and integration. This notice clears by itself once they work again."
+    },
+    "yaml_import_problems": {
+      "title": "Heating Manager couldn't import everything from your YAML",
+      "description": "These parts of {config_file} weren't imported as written:\n\n{problems}\n\nCheck your zones in Settings → Devices & services → Heating Manager and put them right there before you delete the file. This notice goes away once the `heating_manager:` entry is removed from configuration.yaml and Home Assistant is restarted."
+    },
+    "not_warming": {
+      "title": "Heating Manager has rooms that aren't getting warmer",
+      "description": "These rooms have been heated for 4 hours or more without getting warmer, and the boiler may be running all day for them:\n\n{rooms}\n\nCheck that the boiler really runs, that each TRV opens its valve, and that the sensor is in the right room. In very cold weather the radiators may simply not be able to keep up. This notice clears by itself."
+    },
+    "readings_disagree": {
+      "title": "Heating Manager has rooms whose temperature readings disagree",
+      "description": "For 2 hours, these rooms' readings have been too far apart for both to be right:\n\n{rooms}\n\nA sensor may be stuck, or in the wrong room, and the room too cold or too warm because of it. A TRV reading much colder than its room can also mean a draught from a window. This notice clears by itself once the readings agree."
+    },
+    "boiler_automation": {
+      "title": "An automation follows an entity Heating Manager doesn't have",
+      "description": "These automations use `climate.heating_manager`, but your whole-house entity is `{entity_id}`:\n\n{automations}\n\nIf one of them switches your boiler, the boiler may never come on. Change `climate.heating_manager` to `{entity_id}` everywhere in it. This notice clears by itself."
     }
   },
   "entity": {
