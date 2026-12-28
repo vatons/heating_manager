@@ -1,6 +1,7 @@
 """Boost mode management for Heating Manager."""
 from datetime import datetime, timedelta
 import logging
+from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
@@ -12,6 +13,7 @@ from .const import (
     DEFAULT_BOOST_TEMP_INCREASE,
     MAX_BOOST_TEMP,
 )
+from .stored_state import as_number, clean_rooms
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -209,14 +211,17 @@ class BoostManager:
         """
         current_time = dt_util.utcnow()
 
-        for zone_id, rooms in stored_boost.items():
-            for room_id, boost_info in rooms.items():
-                end_time = dt_util.parse_datetime(boost_info["end_time"])
-                if end_time and end_time > current_time:
-                    if zone_id not in self.boost_state:
-                        self.boost_state[zone_id] = {}
-                    self.boost_state[zone_id][room_id] = {
-                        "temperature": boost_info["temperature"],
-                        "end_time": end_time,
-                        "duration": boost_info["duration"],
-                    }
+        def clean(boost_info: Any) -> dict | None:
+            if not isinstance(boost_info, dict) or not isinstance(boost_info.get("end_time"), str):
+                return None
+            temperature = as_number(boost_info.get("temperature"))
+            end_time = dt_util.parse_datetime(boost_info["end_time"])
+            if temperature is None or end_time is None or end_time.tzinfo is None or end_time <= current_time:
+                return None
+            return {
+                "temperature": temperature,
+                "end_time": end_time,
+                "duration": as_number(boost_info.get("duration")) or self.boost_duration,
+            }
+
+        self.boost_state = clean_rooms(stored_boost, clean)

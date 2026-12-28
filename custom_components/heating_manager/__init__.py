@@ -55,12 +55,13 @@ from .const import (
     CONF_TRV_OVERSHOOT_ENABLED,
     CONF_TRV_OVERSHOOT_MAX,
     CONF_TRV_OVERSHOOT_THRESHOLD,
+    CONF_SENSOR_TIMEOUT,
     CONF_UPDATE_INTERVAL,
     DOMAIN,
     SERVICE_SET_MODE,
 )
 from .climate import async_link_room_devices
-from .coordinator import MISSING_ENTITIES_ISSUE, SENSOR_PROBLEMS_ISSUE, HeatingManagerCoordinator
+from .coordinator import ISSUES, HeatingManagerCoordinator
 from .schedule_manager import is_legacy_schedule
 from .entry_data import (
     CONF_ROOM_ID,
@@ -69,6 +70,7 @@ from .entry_data import (
     SETTINGS_BY_KEY,
     SUBENTRY_ZONE,
     coerce_setting,
+    drop_own_entities,
     entry_to_runtime,
     schedule_changes,
     legacy_unique_id_map,
@@ -96,6 +98,7 @@ CONFIG_SCHEMA = vol.Schema(
                 vol.Optional(CONF_MINIMUM_TEMP): vol.Coerce(float),
                 vol.Optional(CONF_FROST_PROTECTION_TEMP): vol.Coerce(float),
                 vol.Optional(CONF_FALLBACK_MODE): cv.string,
+                vol.Optional(CONF_SENSOR_TIMEOUT): cv.positive_int,
                 vol.Optional(CONF_BOOST_DURATION): cv.positive_int,
                 vol.Optional(CONF_HEATING_DEADBAND): vol.Coerce(float),
                 vol.Optional(CONF_TRV_OVERSHOOT_ENABLED): cv.boolean,
@@ -172,7 +175,7 @@ async def _async_import_yaml(hass: HomeAssistant, conf: dict) -> bool:
         return True
 
     def load_config():
-        with open(config_file, "r") as f:
+        with open(config_file, encoding="utf-8") as f:
             return yaml.safe_load(f)
 
     try:
@@ -180,7 +183,7 @@ async def _async_import_yaml(hass: HomeAssistant, conf: dict) -> bool:
     except FileNotFoundError:
         _LOGGER.error("Heating manager config file not found: %s", config_file)
         return False
-    except yaml.YAMLError as err:
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as err:
         _LOGGER.error("Error parsing heating manager config: %s", err)
         return False
 
@@ -319,6 +322,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatingManagerConfigEntr
     _async_update_titles(hass, entry)
     config, settings = entry_to_runtime(entry)
     _async_migrate_unique_ids(hass, config)
+    ignored = [
+        f"- {own}: one of Heating Manager's own entities, so it isn't used"
+        for own in drop_own_entities(hass, config.get("zones", {}))
+    ]
+    for line in ignored:
+        _LOGGER.error("Configuration problem: %s", line[2:])
 
     coordinator = HeatingManagerCoordinator(
         hass,
@@ -341,6 +350,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatingManagerConfigEntr
         min_boiler_on_time=settings[CONF_MIN_BOILER_ON_TIME],
         min_boiler_off_time=settings[CONF_MIN_BOILER_OFF_TIME],
         max_heating_duration=settings[CONF_MAX_HEATING_DURATION],
+        sensor_timeout=settings[CONF_SENSOR_TIMEOUT],
+        ignored_entities=ignored,
         config_entry=entry,
     )
     await coordinator.async_config_entry_first_refresh()
@@ -390,6 +401,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: HeatingManagerConfigEnt
         await coordinator.async_shutdown()
         coordinator.trv_controller.cancel_pending()
         await coordinator.async_save_state()
-        ir.async_delete_issue(hass, DOMAIN, MISSING_ENTITIES_ISSUE)
-        ir.async_delete_issue(hass, DOMAIN, SENSOR_PROBLEMS_ISSUE)
+        for issue_id in ISSUES:
+            ir.async_delete_issue(hass, DOMAIN, issue_id)
     return unloaded

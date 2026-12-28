@@ -10,33 +10,36 @@ Heating Manager doesn't switch the boiler itself: an automation follows the `hva
 
 ```yaml
 automation:
-  - alias: "Boiler on"
+  - alias: "Boiler follows Heating Manager"
     triggers:
       - trigger: state
         entity_id: climate.heating_manager
         attribute: hvac_action
-        to: "heating"
+      # Also check after a restart and every 5 minutes, so the boiler can't stay
+      # wrong if a change was missed
+      - trigger: homeassistant
+        event: start
+      - trigger: time_pattern
+        minutes: "/5"
     actions:
-      - action: switch.turn_on
-        target:
-          entity_id: switch.main_boiler
-
-  - alias: "Boiler off"
-    triggers:
-      - trigger: state
-        entity_id: climate.heating_manager
-        attribute: hvac_action
-        to: "idle"
-      # Fail-safe: don't leave the boiler on if Heating Manager stops working
-      - trigger: state
-        entity_id: climate.heating_manager
-        to: "unavailable"
-        for: "00:10:00"
-    actions:
-      - action: switch.turn_off
-        target:
-          entity_id: switch.main_boiler
+      - if:
+          - condition: template
+            value_template: "{{ is_state_attr('climate.heating_manager', 'hvac_action', 'heating') }}"
+        then:
+          - action: switch.turn_on
+            target:
+              entity_id: switch.main_boiler
+        else:
+          - action: switch.turn_off
+            target:
+              entity_id: switch.main_boiler
 ```
+
+The boiler is off whenever Heating Manager isn't calling for heat, including while it's unavailable (e.g. for a few seconds after you change its settings).
+
+**Replace the older pair of automations** ("Boiler on" and "Boiler off") that this page showed before version 3.16 if you used them. They only reacted to changes, so after a restart the boiler could stay on in a warm house, or off in a cold one.
+
+**Leave the water somewhere to go.** For a few minutes at a time the boiler can run with every TRV shut: for the rest of its minimum on time, or before slow battery TRVs open. Have an automatic bypass valve, or one radiator without a TRV, as most boilers require anyway.
 
 This can't help if Home Assistant itself stops. If your relay has an auto-off timer or a hardware thermostat can limit it, use that too.
 
@@ -61,7 +64,7 @@ The zone's `hvac_action` is `heating` based on the configured mode:
 - **any_room**: any room starts below its target minus the deadband, and carries on until it reaches the target
 - **zone_average**: the same, for the average room temperature and average target
 
-Whatever the mode, a **boosted** room calls for heat until it reaches its boost temperature, and a room switched off calls if it's [close to freezing](entities.md#switching-a-room-off).
+Whatever the mode, a **boosted** room calls for heat until it reaches its boost temperature, and so does a room that's [close to freezing](#frost-protection).
 
 ## Heating deadband
 
@@ -94,11 +97,24 @@ Higher values (0.5°C) = Less cycling, more temperature variation
 
 ## Boiler protection
 
-To stop the boiler short-cycling, set **Minimum boiler on time** and **Minimum boiler off time** in **Configure → Settings → Boiler protection** (minutes, 0 = off, the default). Once a zone starts calling for heat it keeps calling for at least the on time; once it stops, it waits at least the off time before calling again. The global entity is held the same way, so zones taking turns can't cycle a shared boiler. TRVs aren't held: a room that's warm enough still closes its TRV.
+**Minimum boiler on time** and **Minimum boiler off time** (**Configure → Settings → Boiler protection**, in minutes, 0 = off) stop the boiler short-cycling. Once a zone starts calling for heat it keeps calling for at least the on time; once it stops, it waits at least the off time before calling again. The global entity is held the same way, so zones taking turns can't cycle a shared boiler. TRVs aren't held: a room that's warm enough still closes its TRV.
 
-**Watchdog.** A faulty sensor can keep a zone calling for heat forever: one that has stopped reporting (the room heats on a fallback temperature), or one stuck on the same reading. Once a zone has called for heat continuously for **Watchdog check after** (**Configure → Settings → Boiler protection**, 240 minutes by default, 0 = off), each room keeping it calling is checked. A room whose sensors are stale, or whose reading hasn't changed at all for 2 hours while heated, is held: its TRVs go to minimum and it stops calling for heat, until its sensor works again (back on its own sensors, or a stuck reading moves). Its `watchdog` attribute shows `sensors_stale` or `sensor_stuck` meanwhile, and the reason is logged. A room that's just slow to warm, or holding steady below target on a very cold day, keeps heating. Boosts and manual temperatures are left alone.
+New installations start with 5 minutes each, which allows at most 6 starts an hour and suits most gas boilers. Use 10 or more for an oil boiler or a heat pump. **If you installed before 3.16, both are probably still 0: set them**, above all with sensors that report in steps of 0.5 °C, which can start the boiler 9 or 10 times an hour.
+
+**Watchdog.** A faulty sensor can keep a zone calling for heat forever: one that has stopped reporting (the room heats on a fallback temperature), or one stuck on the same reading. Once a zone has called for heat continuously for **Watchdog check after** (**Configure → Settings → Boiler protection**, 240 minutes by default, 0 = off), each room keeping it calling is checked. A room is held if its sensors are stale, or if its reading hasn't changed at all during 2 hours of heating (6 hours of calling, if the zone's heat source says it's off). Its TRVs go to minimum and it stops calling for heat, until its sensor works again (back on its own sensors, or a stuck reading moves). Its `watchdog` attribute shows `sensors_stale` or `sensor_stuck` meanwhile, and the reason is logged. Boosts and manual temperatures are left alone.
+
+- A held room is still protected from [frost](#frost-protection).
+- A room that's just slow to warm keeps heating. With a coarse sensor, a room holding steady below target on a very cold day can look stuck and be held. Once it has cooled enough for the reading to move, heating resumes and that sensor isn't doubted again for 12 hours.
 
 The zone entity shows `heating_demand_requested` (what the rooms want now) next to `heating_demand` (what's being signalled), and `demand_hold` (`min_on`, `min_off` or null) explains any difference. The global entity has `demand_hold` too.
+
+## Frost protection
+
+A room that falls 0.3 °C below the **frost protection temperature** (**Configure → Settings → Temperatures**, 7 °C by default) calls for heat until it's back up to it, whatever its zone's demand mode, so warm rooms can't hide a freezing one in `zone_average` mode. This covers every room with a TRV and a temperature: in away mode, switched off, or held by the watchdog. It never heats a room above its own target, so a schedule may go lower.
+
+If a room's own sensors aren't working, its fallback temperature or its TRVs' own reading is used, whichever is colder (only the TRVs' if its sensor is stuck). TRVs often read a few degrees warm, so the room can then get colder than the setting: set it with some margin.
+
+Monitoring-only zones aren't protected.
 
 ## Monitoring-only zones
 

@@ -135,7 +135,7 @@ data:
   mode: away
 ```
 
-Rooms are heated only if they fall below the frost protection temperature (**Configure → Settings → Temperatures**), and a boost doesn't call for heat while away mode is on.
+Rooms are heated only if they fall below the [frost protection](heating-demand.md#frost-protection) temperature (**Configure → Settings → Temperatures**), and a boost doesn't call for heat while away mode is on.
 
 ## Upgrading from periods
 

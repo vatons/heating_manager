@@ -8,13 +8,19 @@
 - Verify sensors are updating (check state in Developer Tools)
 - Check logs for errors: `Settings > System > Logs`
 
-## Repair notice: "Heating Manager can't find some entities"
+## Repair notice: "Heating Manager can't use some entities"
 
 A TRV or sensor used by a room has been missing (renamed, deleted, or its integration didn't load) or disabled for 10 minutes. The notice lists each one with its room. Update the room in its zone's form, or re-enable/restore the entity; the notice clears by itself. Devices that are merely offline (state "unavailable") aren't listed here.
 
+Heating Manager's own climate entities are listed too if a room uses one as a TRV or sensor, or a zone as its heat source. They're ignored, because a room would be setting its own target. Choose the TRV or boiler itself.
+
 ## Repair notice: rooms without a working temperature sensor
 
-A heated room has had no working sensor for 10 minutes, on top of the 30 minutes a sensor may be silent. The notice lists each room and what's happening meanwhile: it's heating on a fallback temperature, it has no temperature so can't call for heat, or the watchdog is holding its TRVs at minimum. Check the sensor's battery, signal and integration. The notice clears by itself once the sensor works again.
+A heated room has had no working sensor for 10 minutes, on top of the [sensor timeout](sensors.md#sensor-timeout). The notice lists each room and what's happening meanwhile: it's heating on a fallback temperature, it has no temperature so can't call for heat, or the watchdog is holding its TRVs at minimum (except against frost). Check the sensor's battery, signal and integration. The notice clears by itself once the sensor works again.
+
+## Repair notice: "Heating Manager can't control some TRVs"
+
+A TRV has been unavailable, or hasn't taken its commands, for 30 minutes. Until it's back, its room may get cold while the boiler runs for it, or stay too warm. Check its battery, signal and integration. The notice clears by itself.
 
 ## TRVs Not Responding
 
@@ -28,5 +34,5 @@ A heated room has had no working sensor for 10 minutes, on top of the 30 minutes
 ## Temperature Readings Incorrect
 
 - Check which sensors are being used: see room temperature sensor attributes
-- Verify sensor update frequency (should be < 15 minutes)
+- Check how often the sensor reports: longer than the [sensor timeout](sensors.md#sensor-timeout) and it isn't used
 - Check fallback mode in configuration

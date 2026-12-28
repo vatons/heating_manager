@@ -1,6 +1,7 @@
 """Schedule management for Heating Manager."""
 from datetime import datetime, timedelta
 import logging
+import math
 import re
 from typing import Any
 
@@ -12,6 +13,7 @@ from .const import (
     CONF_WEEKDAY,
     CONF_WEEKEND,
     DAY_KEYS,
+    MAX_TARGET_TEMP,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -196,6 +198,8 @@ class ScheduleManager:
                 temperature = float(entry.get(CONF_TEMPERATURE)) if isinstance(entry, dict) else None
             except (TypeError, ValueError):
                 temperature = None
+            if temperature is not None and not (math.isfinite(temperature) and temperature <= MAX_TARGET_TEMP):
+                temperature = None      # e.g. 195 for 19.5, imported before 3.16 checked for it
             if start is None or temperature is None:
                 self._warn_invalid(zone_config, entry)
                 continue
@@ -208,7 +212,7 @@ class ScheduleManager:
             self._warned.add(key)
             _LOGGER.warning(
                 "Ignoring schedule entry with an invalid time or temperature in zone %s: %s "
-                "(use a time like \"07:30\" and a temperature)",
+                "(use a time like \"07:30\" and a temperature up to 30 °C)",
                 zone_config.get("name", "unknown"),
                 entry,
             )

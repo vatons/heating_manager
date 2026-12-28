@@ -1060,7 +1060,10 @@ async def test_import_yaml_into_empty_entry(hass, env, config_file):
     assert "Downstairs: 2 room(s), 3 schedule period(s)" in zones_text
     assert "replaces" not in zones_text
     assert result["description_placeholders"]["settings"] == "2"     # minimum_temp, heating_demand_mode
-    assert result["description_placeholders"]["warnings"] == ""
+    # The file's one entry without a valid time is pointed out
+    warnings = result["description_placeholders"]["warnings"]
+    assert warnings.startswith("Not imported as written:") and warnings.count("\n- ") == 1
+    assert "no valid time" in warnings
 
     await confirm_import(hass, flow_id)
     assert set(zones(empty)) == {"downstairs"}

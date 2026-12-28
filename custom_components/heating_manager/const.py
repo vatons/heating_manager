@@ -1,6 +1,4 @@
 """Constants for the Heating Manager integration."""
-from datetime import timedelta
-
 DOMAIN = "heating_manager"
 
 # Configuration keys
@@ -13,6 +11,7 @@ CONF_SENSORS = "sensors"
 CONF_TEMPERATURE_OFFSET = "temperature_offset"
 CONF_UPDATE_INTERVAL = "update_interval"
 CONF_FALLBACK_MODE = "fallback_mode"
+CONF_SENSOR_TIMEOUT = "sensor_timeout"
 CONF_MINIMUM_TEMP = "minimum_temp"
 CONF_FROST_PROTECTION_TEMP = "frost_protection_temp"
 CONF_HEATING_DEMAND_MODE = "heating_demand_mode"
@@ -54,10 +53,13 @@ DEFAULT_MINIMUM_TEMP = 7.0  # degrees — used outside active schedule periods (
 DEFAULT_FROST_PROTECTION_TEMP = 7.0 # degrees
 DEFAULT_BOOST_DURATION = 30  # minutes
 DEFAULT_BOOST_TEMP_INCREASE = 2.0  # degrees
+MIN_TARGET_TEMP = 5.0               # Lowest and highest temperature a schedule may use (°C)
+MAX_TARGET_TEMP = 30.0
+MAX_ROOM_OFFSET = 5.0               # °C either way
 MAX_BOOST_TEMP = 30.0              # Maximum allowed boost target temperature (°C)
 MIN_BOOST_DURATION = 1             # minutes
 MAX_BOOST_DURATION = 480           # minutes
-DEFAULT_SENSOR_TIMEOUT = 30  # minutes
+DEFAULT_SENSOR_TIMEOUT = 30  # minutes; a sensor that hasn't reported for this long isn't used
 DEFAULT_FALLBACK_MODE = "zone_average"
 DEFAULT_HEATING_DEMAND_MODE = "any_room"
 DEFAULT_HEATING_DEADBAND = 0.3  # degrees (°C)
@@ -67,8 +69,9 @@ DEFAULT_TRV_OVERSHOOT_THRESHOLD = 0.3  # degrees (°C)
 DEFAULT_TRV_COOLDOWN_OFFSET = 1.0  # degrees (°C)
 DEFAULT_TRV_OFFSET_EMA_ALPHA = 0.15   # EMA smoothing factor (0.1=stable, 0.2=responsive)
 DEFAULT_TRV_DEFAULT_OFFSET = 0.0      # Initial assumed offset when no EMA history exists
-DEFAULT_MIN_BOILER_ON_TIME = 0        # minutes; 0 = no minimum (heat demand follows rooms immediately)
-DEFAULT_MIN_BOILER_OFF_TIME = 0       # minutes
+# Minutes; 0 = no minimum. 5 + 5 allows at most 6 starts an hour, a usual limit for a gas boiler
+DEFAULT_MIN_BOILER_ON_TIME = 5
+DEFAULT_MIN_BOILER_OFF_TIME = 5
 
 # Analytics defaults
 DEFAULT_ANALYTICS_ENABLED = True
@@ -120,6 +123,3 @@ SERVICE_SET_MODE = "set_mode"
 # Storage
 STORAGE_KEY = f"{DOMAIN}.storage"
 STORAGE_VERSION = 2  # v2: room_heating_state now nested under {"room_heating_state": ..., "zone_avg_heating_active": ...}
-
-# A sensor that hasn't reported for this long isn't used
-SENSOR_TIMEOUT = timedelta(minutes=DEFAULT_SENSOR_TIMEOUT)

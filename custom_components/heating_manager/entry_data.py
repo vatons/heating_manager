@@ -30,8 +30,11 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 import logging
+import math
 from typing import Any
 
+from homeassistant.core import HomeAssistant, valid_entity_id
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util import slugify
 
 from .const import (
@@ -41,6 +44,7 @@ from .const import (
     CONF_DERIVATIVE_SMOOTHING,
     CONF_END,
     CONF_FALLBACK_MODE,
+    CONF_SENSOR_TIMEOUT,
     CONF_FROST_PROTECTION_TEMP,
     CONF_HEATING_DEADBAND,
     CONF_HEATING_DEMAND_MODE,
@@ -86,6 +90,11 @@ from .const import (
     DEFAULT_TRV_OVERSHOOT_MAX,
     DEFAULT_TRV_OVERSHOOT_THRESHOLD,
     DEFAULT_UPDATE_INTERVAL,
+    DEFAULT_SENSOR_TIMEOUT,
+    DOMAIN,
+    MAX_ROOM_OFFSET,
+    MAX_TARGET_TEMP,
+    MIN_TARGET_TEMP,
     FALLBACK_MODE_LAST_KNOWN,
     FALLBACK_MODE_TRV,
     FALLBACK_MODE_ZONE_AVERAGE,
@@ -126,6 +135,7 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec(CONF_FROST_PROTECTION_TEMP, DEFAULT_FROST_PROTECTION_TEMP, "float", minimum=1, maximum=15, step=0.5, unit="°C"),
     SettingSpec(CONF_HEATING_DEMAND_MODE, DEFAULT_HEATING_DEMAND_MODE, "select", options=tuple(HEATING_DEMAND_MODES)),
     SettingSpec(CONF_FALLBACK_MODE, DEFAULT_FALLBACK_MODE, "select", options=tuple(FALLBACK_MODES)),
+    SettingSpec(CONF_SENSOR_TIMEOUT, DEFAULT_SENSOR_TIMEOUT, "int", minimum=10, maximum=720, step=5, unit="min"),
     SettingSpec(CONF_OUTDOOR_TEMPERATURE, "", "entity"),
     SettingSpec(CONF_HEATING_DEADBAND, DEFAULT_HEATING_DEADBAND, "float", minimum=0.1, maximum=5, step=0.1, unit="°C"),
     SettingSpec(CONF_BOOST_DURATION, DEFAULT_BOOST_DURATION, "int", minimum=1, maximum=480, step=1, unit="min"),
@@ -207,7 +217,9 @@ def coerce_setting(spec: SettingSpec, value: Any) -> Any:
         if spec.kind == "entity":
             return value if isinstance(value, str) and (value == "" or "." in value) else spec.default
         number = int(value) if spec.kind == "int" else float(value)
-    except (TypeError, ValueError):
+        if not math.isfinite(number):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
         _LOGGER.warning("Invalid value %r for %s, using default %r", value, spec.key, spec.default)
         return spec.default
     if (spec.minimum is not None and number < spec.minimum) or (
@@ -562,7 +574,27 @@ def match_room_ids(new_rooms: list[dict], old_rooms: list[dict], taken: set[str]
 # YAML import
 # ---------------------------------------------------------------------------
 
-def _normalise_schedule(zone_name: str, schedule: Any) -> dict[str, list[dict]]:
+def _import_temperature(where: str, entry: dict, problems: list[str]) -> float | None:
+    """A schedule entry's temperature. One that can't be right isn't imported; one that's
+    only too low is raised: leaving out a night-time change would heat all night."""
+    value = entry.get(CONF_TEMPERATURE)
+    try:
+        temperature = float(value)
+    except (TypeError, ValueError):
+        temperature = math.nan
+    if not temperature <= MAX_TARGET_TEMP:      # also when it's not a number
+        problems.append(
+            f"{where}: {value} isn't a temperature from {MIN_TARGET_TEMP:g} to {MAX_TARGET_TEMP:g} °C; "
+            "that schedule entry is left out"
+        )
+        return None
+    if temperature < MIN_TARGET_TEMP:
+        problems.append(f"{where}: {value} °C raised to the lowest possible, {MIN_TARGET_TEMP:g} °C")
+        return MIN_TARGET_TEMP
+    return temperature
+
+
+def _normalise_schedule(zone_name: str, schedule: Any, problems: list[str]) -> dict[str, list[dict]]:
     """A YAML schedule, cleaned up: pre-3.7 periods (start, end) or changes (start only).
 
     Periods are kept as periods here (the import screen reports their overlaps);
@@ -573,16 +605,16 @@ def _normalise_schedule(zone_name: str, schedule: Any) -> dict[str, list[dict]]:
         return result
     legacy = is_legacy_schedule(schedule)
     for day in DAY_TYPES:
-        for period in schedule.get(day) or []:
+        for period in _as_list(schedule.get(day)):
             if not isinstance(period, dict):
+                problems.append(f"{zone_name}, {day}: {period!r} isn't a schedule entry")
                 continue
             start, end = parse_time(period.get(CONF_START)), parse_time(period.get(CONF_END))
-            try:
-                temperature = float(period.get(CONF_TEMPERATURE))
-            except (TypeError, ValueError):
-                temperature = None
-            if start is None or temperature is None or (legacy and end is None):
-                _LOGGER.warning("Not importing invalid schedule entry in %s: %s", zone_name, period)
+            if start is None or (legacy and end is None):
+                problems.append(f"{zone_name}, {day}: no valid time in {period}; that schedule entry is left out")
+                continue
+            temperature = _import_temperature(f"{zone_name}, {day} {format_time(start)}", period, problems)
+            if temperature is None:
                 continue
             entry = {CONF_START: format_time(start % (24 * 60)), CONF_TEMPERATURE: temperature}
             if legacy:
@@ -592,30 +624,98 @@ def _normalise_schedule(zone_name: str, schedule: Any) -> dict[str, list[dict]]:
         result[day] = sort_periods(result[day])
     # Days with their own schedule: changes (start, temperature) only
     for day in DAY_KEYS:
-        if changes := _clean_changes(schedule.get(day)):
+        entries = []
+        for entry in _as_list(schedule.get(day)):
+            start = parse_time(entry.get(CONF_START)) if isinstance(entry, dict) else None
+            if start is None:
+                problems.append(f"{zone_name}, {day}: no valid time in {entry}; that schedule entry is left out")
+                continue
+            temperature = _import_temperature(f"{zone_name}, {day} {format_time(start)}", entry, problems)
+            if temperature is not None:
+                entries.append({CONF_START: format_time(start % (24 * 60)), CONF_TEMPERATURE: temperature})
+        if changes := _clean_changes(entries):
             result[day] = changes
     return result
 
 
-def _normalise_sensors(sensors: Any) -> list[dict]:
+def _as_list(value: Any) -> list:
+    """A YAML list, or a single item written without one."""
+    if value is None or value == "":
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _normalise_trvs(where: str, trvs: Any, problems: list[str]) -> list[str]:
     result = []
-    for sensor in sensors or []:
-        if isinstance(sensor, str):
-            result.append({"temperature": sensor})
-        elif isinstance(sensor, dict) and sensor.get("temperature"):
-            entry = {"temperature": sensor["temperature"]}
-            if sensor.get("last_seen"):
-                entry["last_seen"] = sensor["last_seen"]
-            result.append(entry)
+    for item in _as_list(trvs):
+        # "climate.a, climate.b" is a common way to write a list of entities
+        for trv in item.split(",") if isinstance(item, str) else [item]:
+            trv = trv.strip() if isinstance(trv, str) else trv
+            if isinstance(trv, str) and trv.startswith("climate.") and valid_entity_id(trv):
+                result.append(trv)
+            elif trv != "":
+                problems.append(f"{where}: {trv!r} isn't a climate entity, so it isn't used as a TRV")
     return result
 
 
-def yaml_to_options(heating_config: dict, conf: dict | None = None) -> dict[str, Any]:
+def _normalise_sensors(where: str, sensors: Any, problems: list[str]) -> list[dict]:
+    result = []
+    for item in _as_list(sensors):
+        for sensor in item.split(",") if isinstance(item, str) else [item]:
+            entry = sensor if isinstance(sensor, dict) else {"temperature": sensor}
+            entity_id = entry.get("temperature")
+            entity_id = entity_id.strip() if isinstance(entity_id, str) else entity_id
+            if entity_id == "":
+                continue
+            if not isinstance(entity_id, str) or not valid_entity_id(entity_id):
+                problems.append(f"{where}: {entity_id!r} isn't an entity, so it isn't used as a sensor")
+                continue
+            last_seen = entry.get("last_seen")
+            result.append({"temperature": entity_id, **({"last_seen": last_seen} if last_seen else {})})
+    return result
+
+
+def drop_own_entities(hass: HomeAssistant, zones: dict[str, dict]) -> list[str]:
+    """Take Heating Manager's own entities out of these zones (runtime layout), saying which.
+
+    A room that uses its own (or another room's) climate entity as a TRV sets its own
+    target, which then climbs to the maximum by itself.
+    """
+    problems = []
+    for zone_id, zone in zones.items():
+        name = zone.get("name", zone_id)
+        if is_own_entity(hass, zone.get(CONF_HEAT_SOURCE)):
+            problems.append(f"{zone.pop(CONF_HEAT_SOURCE)} (heat source of {name})")
+        for room_id, room in (zone.get(CONF_ROOMS) or {}).items():
+            where = f"{name} / {room.get('name', room_id)}"
+            for key, kind in ((CONF_TRVS, "TRV"), (CONF_SENSORS, "temperature sensor")):
+                kept = []
+                for item in room.get(key) or []:
+                    entity_id = item.get("temperature") if isinstance(item, dict) else item
+                    if is_own_entity(hass, entity_id):
+                        problems.append(f"{entity_id} ({kind} in {where})")
+                    else:
+                        kept.append(item)
+                if key in room:
+                    room[key] = kept
+    return problems
+
+
+def is_own_entity(hass: HomeAssistant, entity_id: str | None) -> bool:
+    entity = er.async_get(hass).async_get(entity_id) if entity_id else None
+    return entity is not None and entity.platform == DOMAIN
+
+
+def yaml_to_options(
+    heating_config: dict, conf: dict | None = None, problems: list[str] | None = None
+) -> dict[str, Any]:
     """Convert heating_manager.yaml (plus configuration.yaml overrides) to entry options.
 
     Settings precedence matches the old YAML setup: heating_manager.yaml, then
-    configuration.yaml, then defaults.
+    configuration.yaml, then defaults. Anything that can't be imported as written is
+    logged, and added to problems.
     """
+    problems = [] if problems is None else problems
     conf = conf or {}
     heating_config = heating_config if isinstance(heating_config, dict) else {}
 
@@ -625,15 +725,19 @@ def yaml_to_options(heating_config: dict, conf: dict | None = None) -> dict[str,
         settings[spec.key] = coerce_setting(spec, value)
 
     zones: dict[str, dict] = {}
-    for zone_id, zone in (heating_config.get(CONF_ZONES) or {}).items():
+    yaml_zones = heating_config.get(CONF_ZONES) or {}
+    if not isinstance(yaml_zones, dict):
+        problems.append("zones: must be a mapping of zone names, not a list")
+        yaml_zones = {}
+    for zone_id, zone in yaml_zones.items():
         if not isinstance(zone, dict):
-            _LOGGER.warning("Not importing zone %s: not a mapping", zone_id)
+            problems.append(f"Zone {zone_id} isn't a mapping, so it's left out")
             continue
         zone_id = str(zone_id)
         name = str(zone.get("name") or zone_id)
         zone_options: dict[str, Any] = {
             "name": name,
-            CONF_SCHEDULE: _normalise_schedule(name, zone.get(CONF_SCHEDULE)),
+            CONF_SCHEDULE: _normalise_schedule(name, zone.get(CONF_SCHEDULE), problems),
             CONF_ROOMS: {},
         }
         if zone.get(CONF_HEATING_DEMAND_MODE) in HEATING_DEMAND_MODES:
@@ -646,22 +750,31 @@ def yaml_to_options(heating_config: dict, conf: dict | None = None) -> dict[str,
         if isinstance(rooms, dict):
             for room_id, room in rooms.items():
                 if not isinstance(room, dict):
-                    _LOGGER.warning("Not importing room %s/%s: not a mapping", zone_id, room_id)
+                    problems.append(f"Room {name} / {room_id} isn't a mapping, so it's left out")
                     continue
+                where = f"{name} / {room.get('name') or room_id}"
                 room_options: dict[str, Any] = {
                     "name": str(room.get("name") or room_id),
-                    CONF_TRVS: [t for t in (room.get(CONF_TRVS) or []) if isinstance(t, str)],
-                    CONF_SENSORS: _normalise_sensors(room.get(CONF_SENSORS)),
+                    CONF_TRVS: _normalise_trvs(where, room.get(CONF_TRVS), problems),
+                    CONF_SENSORS: _normalise_sensors(where, room.get(CONF_SENSORS), problems),
                 }
                 try:
                     offset = float(room.get(CONF_TEMPERATURE_OFFSET) or 0.0)
                 except (TypeError, ValueError):
+                    offset = math.nan
+                if not abs(offset) <= MAX_ROOM_OFFSET:
+                    problems.append(
+                        f"{where}: temperature_offset {room[CONF_TEMPERATURE_OFFSET]} isn't from "
+                        f"-{MAX_ROOM_OFFSET:g} to {MAX_ROOM_OFFSET:g} °C; imported without an offset"
+                    )
                     offset = 0.0
                 if offset:
                     room_options[CONF_TEMPERATURE_OFFSET] = offset
                 zone_options[CONF_ROOMS][str(room_id)] = room_options
         zones[zone_id] = zone_options
 
+    for problem in problems:
+        _LOGGER.warning("Importing: %s", problem)
     for problem in dedupe_trvs(zones):
         _LOGGER.warning("Importing: TRV listed in more than one room: %s", problem)
     for zone in zones.values():

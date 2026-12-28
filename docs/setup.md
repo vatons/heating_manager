@@ -30,11 +30,20 @@ If you used an earlier version configured with `heating_manager:` in `configurat
 
 If the automatic import didn't happen (for example, you removed the YAML before upgrading, or the integration was set up with no zones), use **Configure → Import from YAML file** instead. Enter the file's path relative to your config folder (e.g. `heating_manager.yaml`) and choose whether to also import settings. You'll see the zones, rooms and settings found before anything changes. Zones in the file are added, or replace a zone with the same ID (its rooms are replaced too; rooms with the same ID or name keep their entities); other zones are kept. Schedules in the file can use periods with an end (as before 3.7) or changes without one; periods are converted as described under [Schedules](schedules.md#upgrading-from-periods), and any that overlap are listed as warnings (where they do, the earlier one is used, as before). This works any time, not just when upgrading.
 
+Anything that can't be right isn't imported, and is listed before you confirm (or in the log, for the automatic import): a schedule temperature above 30 °C, a room offset beyond ±5 °C, a TRV that isn't a climate entity. A schedule temperature below 5 °C is raised to 5 °C.
+
 After the automatic import, Home Assistant shows a repair notice: remove the `heating_manager:` entry from `configuration.yaml`, delete `heating_manager.yaml` and restart. From then on, make changes on the integration page; edits to the YAML are ignored.
 
 ## Upgrading
 
 Version 3.0 moved zones and rooms out of the Configure menu and onto the integration page; 3.2 moves each zone's rooms into the zone's form; 3.7 turns schedule periods into temperature changes (see [Schedules](schedules.md#upgrading-from-periods)). Your existing setup (2.x or 3.x) is converted automatically on the first restart, keeping entity IDs, history, learned TRV offsets and any device names or areas you set. Room IDs are unique across zones: if two zones had a room with the same ID (e.g. two `bathroom`s), the second becomes `<zone>_bathroom`; its entity ID doesn't change.
+
+**3.16** changes a few things about how your heating behaves:
+
+- **Replace your boiler automation** if it came from this documentation: the older pair could leave the boiler on or off after a restart. See [Controlling the boiler](heating-demand.md#controlling-the-boiler).
+- Set the [minimum boiler on and off times](heating-demand.md#boiler-protection) if they're 0. Only new installations get the new default of 5 minutes.
+- A freezing room calls for heat in every mode, also when its sensor has failed. In away mode with `zone_average`, that means one cold room is enough.
+- A manual temperature ends at the next schedule change even if Home Assistant was off at the time.
 
 ## Fahrenheit
 
