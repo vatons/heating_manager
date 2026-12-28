@@ -10,6 +10,9 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# An average of sensors can come out a hair under the target it equals
+_FLOAT_TOLERANCE = 1e-6
+
 
 class HeatingLogic:
     """Manages heating need calculations and zone demand logic."""
@@ -17,7 +20,7 @@ class HeatingLogic:
     def __init__(self, heating_deadband: float) -> None:
         """Initialize the heating logic manager."""
         self.heating_deadband = heating_deadband
-        self.room_heating_state: dict[str, dict[str, dict]] = {}  # zone_id -> room_id -> {previous_target, target_reached}
+        self.room_heating_state: dict[str, dict[str, dict]] = {}  # zone_id -> room_id -> {previous_target, target_reached, heating}
         self._zone_avg_heating_active: dict[str, bool] = {}  # zone_id -> current demand state (hysteresis)
         # zone_id -> {"previous_target", "target_reached"}: same smart deadband as rooms
         self._zone_avg_target_state: dict[str, dict] = {}
@@ -31,8 +34,11 @@ class HeatingLogic:
         - When target temperature changes: Use minimal deadband (0.1°C) to heat immediately
         - When room hasn't reached target yet: Use minimal deadband (0.1°C)
         - When room reached target and is maintaining: Use full configured deadband
+        - Once heating, carry on until the room is at its target (hysteresis)
 
-        This prevents aggressive cycling while ensuring responsive heating toward new targets.
+        The deadband only decides when heating starts. Stopping at the same temperature
+        would switch the boiler on and off every few minutes, and leave the room a
+        deadband short of its target.
         """
         if room_temp is None or target_temp is None:
             return False
@@ -100,8 +106,12 @@ class HeatingLogic:
                 deadband,
             )
 
-        # Calculate heating need
-        needs_heating = room_temp < target_temp - deadband
+        # Start below target - deadband; once started, stop only at the target
+        if room_state.get("heating"):
+            needs_heating = room_temp < target_temp - _FLOAT_TOLERANCE
+        else:
+            needs_heating = room_temp < target_temp - deadband
+        room_state["heating"] = needs_heating
 
         _LOGGER.debug(
             "Zone %s / Room %s: temp=%.1f°C, target=%.1f°C, deadband=%.1f°C, needs_heating=%s",
@@ -127,17 +137,24 @@ class HeatingLogic:
             True if zone needs heating, False otherwise
         """
         _zone_id_key = zone_id
+        # Frost protection: a room switched off by the user that's freezing gets heat,
+        # whatever the mode (an average could hide it)
+        if any(data.get("frost_protection") for data in rooms.values()):
+            return True
+
         # Rooms switched off by the user, or held by the watchdog, take no part in zone demand
         rooms = {
             room_id: data for room_id, data in rooms.items()
             if not data.get("off") and not data.get("watchdog")
         }
 
-        # BOOST ALWAYS OVERRIDES: If any room has active boost, demand heating
+        # A boosted room that wants heat gets it whatever the mode (an average could hide
+        # it). One that's warm enough, or in away mode, doesn't: its TRVs are closing, and
+        # the boiler would run against shut valves.
         for room_data in rooms.values():
-            if room_data.get("boost"):
+            if room_data.get("boost") and room_data.get("needs_heating"):
                 _LOGGER.debug(
-                    "Zone heating demand: TRUE (room %s has active boost, overriding mode '%s')",
+                    "Zone heating demand: TRUE (boosted room %s wants heat, overriding mode '%s')",
                     room_data.get("name", "unknown"),
                     mode,
                 )

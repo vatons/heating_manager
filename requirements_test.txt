@@ -1,2 +1,5 @@
 # Home Assistant 2026.10.0 (requires Python 3.14)
 pytest-homeassistant-custom-component==0.13.371
+# As pinned by that Home Assistant (package_constraints.txt): the test plugin patches
+# a function newer versions don't have, which fails every test
+habluetooth==7.1.2

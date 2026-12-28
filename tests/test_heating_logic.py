@@ -37,7 +37,7 @@ def test_before_target_reached_uses_minimal_deadband(logic):
 
 def test_target_reached_then_full_deadband_applies(logic):
     assert need(logic, 18.0) is True
-    assert need(logic, 19.95) is False          # reached (within 0.1)
+    assert need(logic, 20.0) is False           # reached
     assert need(logic, 19.8) is False           # within 0.3 deadband: coast
     assert need(logic, 19.69) is True           # below target - deadband
 
@@ -47,6 +47,29 @@ def test_target_change_resets_to_minimal_deadband(logic):
     assert need(logic, 19.8) is False
     # Target raised: should heat immediately with minimal deadband
     assert need(logic, 19.8, target=20.5) is True
+
+
+def test_heating_carries_on_to_the_target(logic):
+    need(logic, 20.0)                            # reached
+    assert need(logic, 19.71) is False
+    assert need(logic, 19.69) is True            # starts below the deadband...
+    assert need(logic, 19.71) is True            # ...and doesn't stop at the same point
+    assert need(logic, 19.99) is True
+    assert need(logic, 20.0) is False
+    assert need(logic, 19.71) is False           # coasts again
+
+
+def test_heating_stops_when_the_target_drops_below_the_room(logic):
+    assert need(logic, 19.0) is True
+    assert need(logic, 19.0, target=17.0) is False
+
+
+def test_heating_in_progress_survives_a_restart(logic):
+    need(logic, 20.0)
+    assert need(logic, 19.6) is True
+    restored = HeatingLogic(0.3)
+    restored.restore_state(logic.get_state_for_storage())
+    assert need(restored, 19.8) is True
 
 
 def test_tiny_target_change_is_ignored(logic):
@@ -96,9 +119,13 @@ def test_unknown_mode_falls_back_to_any_room(logic):
     assert logic.calculate_zone_heating_demand(rooms, "nonsense", "z") is True
 
 
-def test_boost_always_demands_heat(logic):
-    rooms = {"a": room(25, 20, False, boost={"temperature": 22})}
-    assert logic.calculate_zone_heating_demand(rooms, HEATING_DEMAND_MODE_ZONE_AVERAGE, "z") is True
+@pytest.mark.parametrize("mode", [HEATING_DEMAND_MODE_ZONE_AVERAGE, HEATING_DEMAND_MODE_ANY_ROOM])
+def test_boosted_room_demands_heat_only_while_it_needs_it(logic, mode):
+    # Zone average: a's boost isn't outvoted by a warm b
+    rooms = {"a": room(20, 22, True, boost={"temperature": 22}), "b": room(25, 20)}
+    assert logic.calculate_zone_heating_demand(rooms, mode, "z") is True
+    rooms["a"] = room(25, 22, False, boost={"temperature": 22})
+    assert logic.calculate_zone_heating_demand(rooms, mode, "z") is False
 
 
 def reach_target(logic, zone="z", target=20):

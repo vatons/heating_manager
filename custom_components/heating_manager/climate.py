@@ -327,15 +327,13 @@ class RoomClimate(CoordinatorEntity, ClimateEntity):
     @property
     def hvac_action(self) -> HVACAction:
         """Return the current HVAC action."""
-        if self.hvac_mode == HVACMode.OFF:
-            return HVACAction.OFF
-
-        if not self.coordinator.data:
-            return HVACAction.IDLE
-
-        zone_data = self.coordinator.data.get(self._zone_id, {})
+        zone_data = (self.coordinator.data or {}).get(self._zone_id, {})
         rooms = zone_data.get("rooms", {})
         room_data = rooms.get(self._room_id, {})
+
+        # An off room is only ever heated to keep it from freezing
+        if self.hvac_mode == HVACMode.OFF and not room_data.get("frost_protection"):
+            return HVACAction.OFF
 
         # Check if this room needs heating
         if room_data.get("needs_heating", False):
@@ -404,6 +402,8 @@ class RoomClimate(CoordinatorEntity, ClimateEntity):
             "heated": room_data.get("heated", False),
             # Held at minimum by the watchdog: sensors_stale or sensor_stuck
             "watchdog": room_data.get("watchdog"),
+            # Switched off, but being heated to the frost protection temperature
+            "frost_protection": room_data.get("frost_protection", False),
             "away_mode": self.coordinator.away_mode,
 
             # Boost information (grouped)
@@ -509,7 +509,7 @@ class RoomClimate(CoordinatorEntity, ClimateEntity):
         return 0
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
-        """Switch the room off (TRVs held at minimum, no heat demand) or back on."""
+        """Switch the room off (TRVs held at minimum, heated only against frost) or back on."""
         await self.coordinator.set_room_off(
             self._zone_id, self._room_id, hvac_mode == HVACMode.OFF
         )

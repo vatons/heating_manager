@@ -334,9 +334,10 @@ async def test_sensor_dropout_uses_last_value_then_zone_average(hass, zone):
 
 
 async def test_sensor_dropout_with_no_fallback_stops_calling_for_heat(hass, zone):
-    """Only sensor in the zone: once it's 30 min stale the room stops demanding heat."""
+    """Only sensor in the zone, and its TRV is offline too: nothing to heat by."""
     coordinator, trvs, set_room, tick = await zone({"lounge": (True, 18.0)})
     hass.states.async_set("sensor.lounge", "unavailable")
+    trvs["climate.lounge_trv"].set_available(False)
     await tick(31)
     lounge = room_of(coordinator, "lounge")
     assert lounge["temperature"] is None

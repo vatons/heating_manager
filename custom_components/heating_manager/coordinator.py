@@ -49,6 +49,9 @@ STUCK_SENSOR_TIME = timedelta(hours=2)
 # ...and it's working again once its reading moves this far
 SENSOR_MOVED = 0.1
 MISSING_ENTITIES_ISSUE = "missing_entities"
+# A room without a working sensor for this long gets a repair notice
+SENSOR_PROBLEM_GRACE = timedelta(minutes=10)
+SENSOR_PROBLEMS_ISSUE = "sensor_problems"
 
 
 class _HeatingManagerStore(Store):
@@ -148,6 +151,10 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         self._store = _HeatingManagerStore(hass, STORAGE_VERSION, STORAGE_KEY)
         self._log_store: Store = Store(hass, LOG_STORAGE_VERSION, LOG_STORAGE_KEY)
         self._log_saved_version = 0
+        # A delayed save is waiting to be written. async_delay_save restarts its delay on
+        # every call, so calling it at each update would never write anything.
+        self._state_save_pending = False
+        self._log_save_pending = False
 
         # Runtime state
         self.away_mode = False
@@ -176,6 +183,9 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         self.global_heating_demand = False
         self.global_demand_hold: str | None = None
         self._missing_issue_active = False
+        # (zone_id, room_id) -> first seen without a working sensor (UTC)
+        self._sensor_problem_since: dict[tuple[str, str], datetime] = {}
+        self._sensor_issue_active = False
 
         # Initialize manager components
         self.temperature_manager = TemperatureManager(hass, fallback_mode)
@@ -219,11 +229,6 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             current_time = dt_util.now()
             self.outdoor_temperature = self._read_outdoor_temperature()
             _state_changed = False  # Track whether any override was auto-expired
-            # Collect expired overrides to delete after iterating — avoids mutating
-            # manual_room_temp / manual_zone_temp while inside an async loop where
-            # an await point between check and delete could cause a race.
-            _expired_room_overrides: list[tuple[str, str]] = []  # (zone_id, room_id)
-            _expired_zone_overrides: list[str] = []  # zone_id
 
             result = {}
 
@@ -251,6 +256,9 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                     )
                     result[zone_id] = zone_data
                     continue
+
+                if self._expire_overrides(zone_id, zone_config, current_time):
+                    _state_changed = True
 
                 trv_commands: list[dict[str, Any]] = []
                 for room_id, room_config in rooms.items():
@@ -289,39 +297,18 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                             room_id,
                             target_temp,
                         )
-                    elif zone_id in self.manual_room_temp and room_id in self.manual_room_temp[zone_id]:
-                        room_manual_info = self.manual_room_temp[zone_id][room_id]
-                        scheduled_temp = self.schedule_manager.get_scheduled_temperature(
-                            zone_config, current_time
+                    elif room_id in self.manual_room_temp.get(zone_id, {}):
+                        target_temp = self.manual_room_temp[zone_id][room_id]["temperature"]
+                        _LOGGER.debug(
+                            "Zone %s / Room %s: Using room manual temp: %.1f°C",
+                            zone_id,
+                            room_id,
+                            target_temp,
                         )
-                        if scheduled_temp != room_manual_info.get("last_scheduled_temp"):
-                            _expired_room_overrides.append((zone_id, room_id))
-                            target_temp = self._room_default_temperature(
-                                zone_id, room_id, zone_config, room_config, current_time,
-                                _expired_zone_overrides,
-                            )
-                            _state_changed = True
-                            _LOGGER.debug(
-                                "Zone %s / Room %s: Schedule changed, cleared room manual override, using %.1f°C",
-                                zone_id,
-                                room_id,
-                                target_temp,
-                            )
-                        else:
-                            target_temp = room_manual_info["temperature"]
-                            _LOGGER.debug(
-                                "Zone %s / Room %s: Using room manual temp: %.1f°C",
-                                zone_id,
-                                room_id,
-                                target_temp,
-                            )
                     else:
                         target_temp = self._room_default_temperature(
-                            zone_id, room_id, zone_config, room_config, current_time,
-                            _expired_zone_overrides,
+                            zone_id, room_id, zone_config, room_config, current_time
                         )
-                        if zone_id in _expired_zone_overrides:
-                            _state_changed = True
 
                     # Safety check: ensure target_temp is never None
                     if target_temp is None:
@@ -336,17 +323,24 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                     room_off = self.is_room_off(zone_id, room_id)
                     watchdog = self._watchdog_fault(zone_id, room_id, room_temp, temp_metadata["source"])
 
-                    # Determine if room needs heating using smart deadband logic
+                    # Determine if room needs heating using smart deadband logic. A room
+                    # switched off is only kept from freezing.
                     needs_heating = self.heating_logic.calculate_heating_need(
-                        zone_id, room_id, room_temp, target_temp
+                        zone_id, room_id, room_temp,
+                        self.frost_protection_temp if room_off else target_temp,
                     )
+                    frost_protection = (
+                        room_off and needs_heating and not watchdog and not zone_data["monitoring_only"]
+                    )
+                    if frost_protection:
+                        target_temp = self.frost_protection_temp
 
                     if zone_data["monitoring_only"]:
                         # Monitoring-only zone: report temperatures, never heat or touch TRVs
                         needs_heating = False
-                    elif room_off or watchdog:
-                        # Switched off by the user, or held by the watchdog (a faulty
-                        # sensor): hold TRVs at minimum and never demand heat
+                    elif watchdog or (room_off and not frost_protection):
+                        # Switched off by the user (and not freezing), or held by the
+                        # watchdog (a faulty sensor): hold TRVs at minimum, no demand
                         needs_heating = False
                         for trv_id in room_config.get("trvs", []):
                             await self.trv_controller.set_trv_setpoint(trv_id, self.minimum_temp)
@@ -370,6 +364,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                         "needs_heating": needs_heating,
                         "off": room_off,
                         "watchdog": watchdog,
+                        "frost_protection": frost_protection,
                         "trvs": room_config.get("trvs", []),
                         "sensors": sensor_entity_ids,
                         "temperature_source": temp_metadata["source"],
@@ -377,10 +372,8 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                         "temperature_last_seen": temp_metadata["last_seen"],
                         "trv_offset_info": {},  # filled in once TRV setpoints are sent
                         "heating_analytics": None,  # filled in once the zone's demand is known
-                        # An override that ended this update is already shown as ended
                         "manual_room_override": self._override_info(
-                            None if (zone_id, room_id) in _expired_room_overrides
-                            else self.manual_room_temp.get(zone_id, {}).get(room_id)
+                            self.manual_room_temp.get(zone_id, {}).get(room_id)
                         ),
                     }
 
@@ -405,9 +398,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 zone_data["heating_demand_mode"] = zone_demand_mode
                 self._update_heat_flow(zone_id, zone_config, zone_data, current_time)
                 await self._send_trv_setpoints(zone_id, zone_data, trv_commands)
-                zone_data["manual_zone_override"] = self._override_info(
-                    None if zone_id in _expired_zone_overrides else self.manual_zone_temp.get(zone_id)
-                )
+                zone_data["manual_zone_override"] = self._override_info(self.manual_zone_temp.get(zone_id))
                 # When each override's temperature ends: the next schedule change, or
                 # for a skip the change after the one skipped to
                 upcoming = self.schedule_manager.upcoming_changes(zone_config, current_time, 2)
@@ -435,19 +426,13 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
 
                 result[zone_id] = zone_data
 
-            # Apply deferred override deletions collected during the room loop
-            for zone_id, room_id in _expired_room_overrides:
-                if zone_id in self.manual_room_temp:
-                    self.manual_room_temp[zone_id].pop(room_id, None)
-                    if not self.manual_room_temp[zone_id]:
-                        del self.manual_room_temp[zone_id]
-            for zone_id in _expired_zone_overrides:
-                self.manual_zone_temp.pop(zone_id, None)
-
             self._record_analytics(result, current_time)
             if self.heating_analytics is not None and self.heating_analytics.log_version != self._log_saved_version:
-                self._log_store.async_delay_save(self._log_data, LOG_SAVE_DELAY)
+                if not self._log_save_pending:
+                    self._log_save_pending = True
+                    self._log_store.async_delay_save(self._log_data, LOG_SAVE_DELAY)
             self._async_check_missing_entities(zones)
+            self._async_check_sensor_problems(result)
 
             # Global demand (any zone), with the same minimum on/off times, so zones
             # taking turns can't short-cycle a boiler shared between them
@@ -460,10 +445,11 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
 
             if _state_changed:
                 await self._save_state()
-            else:
+            elif not self._state_save_pending:
                 # Learned TRV offsets, heating state and analytics change every
                 # update; persist them periodically (and on shutdown) so they
-                # survive restarts.
+                # survive restarts and power cuts.
+                self._state_save_pending = True
                 self._store.async_delay_save(self._state_data, STATE_SAVE_DELAY)
 
             return result
@@ -471,6 +457,29 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         except Exception as err:
             _LOGGER.exception("Error updating heating manager data: %s", err)
             raise UpdateFailed(f"Error updating data: {err}")
+
+    @callback
+    def _expire_overrides(self, zone_id: str, zone_config: dict, current_time: datetime) -> bool:
+        """End the zone's and its rooms' overrides once the scheduled temperature has changed.
+
+        Checked at every update, also while away mode or a boost hides them: otherwise one
+        set before going away would come back days later. Returns whether any ended.
+        """
+        scheduled = self.schedule_manager.get_scheduled_temperature(zone_config, current_time)
+        expired = False
+        zone_override = self.manual_zone_temp.get(zone_id)
+        if zone_override is not None and zone_override.get("last_scheduled_temp") != scheduled:
+            del self.manual_zone_temp[zone_id]
+            expired = True
+            _LOGGER.debug("Zone %s: Schedule changed, cleared zone manual override", zone_id)
+        rooms = self.manual_room_temp.get(zone_id, {})
+        for room_id in [r for r, override in rooms.items() if override.get("last_scheduled_temp") != scheduled]:
+            del rooms[room_id]
+            expired = True
+            _LOGGER.debug("Zone %s / Room %s: Schedule changed, cleared room manual override", zone_id, room_id)
+        if not rooms:
+            self.manual_room_temp.pop(zone_id, None)
+        return expired
 
     def _apply_room_offset(
         self, zone_id: str, room_id: str, room_config: dict, temperature: float
@@ -501,12 +510,10 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         zone_config: dict,
         room_config: dict,
         current_time: datetime,
-        expired_zone_overrides: list[str] | None = None,
     ) -> float:
         """Target a room inherits: the zone override (if still valid) or the schedule, plus offset.
 
-        A zone override whose schedule period has ended is not used; its
-        zone_id is appended to expired_zone_overrides when that list is given.
+        A zone override whose schedule period has ended is not used.
         """
         scheduled_temp = self.schedule_manager.get_scheduled_temperature(
             zone_config, current_time
@@ -518,11 +525,6 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 base = manual_info["temperature"]
                 _LOGGER.debug(
                     "Zone %s / Room %s: Using zone manual temp: %.1f°C", zone_id, room_id, base
-                )
-            elif expired_zone_overrides is not None and zone_id not in expired_zone_overrides:
-                expired_zone_overrides.append(zone_id)
-                _LOGGER.debug(
-                    "Zone %s: Schedule changed, cleared zone manual override", zone_id
                 )
         return self._apply_room_offset(zone_id, room_id, room_config, base)
 
@@ -687,6 +689,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             self.watchdog_faults[key] = {"reason": reason, "value": room_data["temperature"]}
             room_data["watchdog"] = reason
             room_data["needs_heating"] = False
+            room_data["frost_protection"] = False
             for trv_id in room_data.get("trvs", []):
                 await self.trv_controller.set_trv_setpoint(trv_id, self.minimum_temp)
         if any(key[0] == zone_id for key in self.watchdog_faults):
@@ -842,12 +845,63 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             ir.async_delete_issue(self.hass, DOMAIN, MISSING_ENTITIES_ISSUE)
             self._missing_issue_active = False
 
+    @callback
+    def _async_check_sensor_problems(self, result: dict) -> None:
+        """Raise a repair issue for heated rooms without a working temperature sensor.
+
+        They heat on a fallback temperature, can't call for heat at all (no temperature),
+        or are held by the watchdog: easy to miss until the room is cold. The issue
+        clears once the sensors work again.
+        """
+        now = dt_util.utcnow()
+        problems = []
+        seen = set()
+        for zone_id, zone_data in result.items():
+            if zone_data["monitoring_only"]:
+                continue
+            for room_id, room_data in zone_data["rooms"].items():
+                source = room_data["temperature_source"]
+                if room_data["watchdog"]:
+                    reason = "sensor stale or stuck, so its TRVs are held at minimum"
+                elif room_data["temperature"] is None:
+                    reason = "no temperature, so it can't call for heat"
+                elif room_data["sensors"] and source not in ("local_sensors", "restored"):
+                    reason = {
+                        "zone_average": "no recent reading, using the zone's average",
+                        "trv": "no recent reading, using its TRVs' own temperature",
+                    }.get(source, "no recent reading, using its last known one")
+                else:
+                    continue
+                key = (zone_id, room_id)
+                seen.add(key)
+                since = self._sensor_problem_since.setdefault(key, now)
+                if now - since >= SENSOR_PROBLEM_GRACE:
+                    problems.append(f"- {zone_data['name']} / {room_data['name']}: {reason}")
+        for key in set(self._sensor_problem_since) - seen:
+            del self._sensor_problem_since[key]
+
+        if problems:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                SENSOR_PROBLEMS_ISSUE,
+                is_fixable=False,
+                is_persistent=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=SENSOR_PROBLEMS_ISSUE,
+                translation_placeholders={"rooms": "\n".join(sorted(problems))},
+            )
+            self._sensor_issue_active = True
+        elif self._sensor_issue_active:
+            ir.async_delete_issue(self.hass, DOMAIN, SENSOR_PROBLEMS_ISSUE)
+            self._sensor_issue_active = False
+
     def is_room_off(self, zone_id: str, room_id: str) -> bool:
         """Whether the user has switched this room off."""
         return room_id in self.rooms_off.get(zone_id, [])
 
     async def set_room_off(self, zone_id: str, room_id: str, off: bool) -> None:
-        """Switch a room off (TRVs held at minimum, no heat demand) or back on."""
+        """Switch a room off (TRVs held at minimum, heated only against frost) or back on."""
         rooms = self.rooms_off.setdefault(zone_id, [])
         if off and room_id not in rooms:
             rooms.append(room_id)
@@ -1207,6 +1261,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
 
     def _log_data(self) -> dict:
         """The log of heated stretches, for its own file."""
+        self._log_save_pending = False
         self._log_saved_version = self.heating_analytics.log_version
         return self.heating_analytics.get_log_for_storage()
 
@@ -1215,7 +1270,8 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         await self._store.async_save(self._state_data())
 
     def _state_data(self) -> dict:
-        """Build the persistent state."""
+        """Build the persistent state, to be written now (any delayed save is done with)."""
+        self._state_save_pending = False
         data = {
             "version": STORAGE_VERSION,
             "away_mode": self.away_mode,
