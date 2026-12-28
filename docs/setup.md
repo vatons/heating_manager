@@ -41,8 +41,8 @@ Version 3.0 moved zones and rooms out of the Configure menu and onto the integra
 **3.16** changes a few things about how your heating behaves:
 
 - **Check the ID of your whole-house entity** before you copy that automation: it may not be `climate.heating_manager` if you started with YAML.
-- **Sensor timeout** is 2 hours unless you've saved another. If you use MQTT sensors, [pair them with their last seen entities](sensors.md#choosing-sensors).
-- A room whose sensor has failed is heated by its TRVs' own temperature, and a freezing TRV reading calls for heat even if the room's sensor seems fine. See [Boiler protection](heating-demand.md#boiler-protection).
+- A sensor is left out after 2 hours without a report instead of 30 minutes, and there's a **Sensor timeout** setting to change that. If you use MQTT sensors, [pair them with their last seen entities](sensors.md#choosing-sensors).
+- A room whose sensor has failed is heated by its TRVs' own temperature, and a freezing TRV reading calls for heat if the room's sensor hasn't moved for 3 hours. See [Boiler protection](heating-demand.md#boiler-protection).
 - Consider the new [failsafe](heating-demand.md#when-everything-is-offline) for when every device is offline. It's off by default.
 - New repair notices tell you about TRVs that ignore commands, rooms that don't get warmer and readings that disagree. The `set_boost` action's duration is limited to 1–480 minutes.
 - The room, zone and whole-house entities' detailed attributes (`sensors`, `trv_control`, `heating_analytics`, `schedule`, `boost`) are no longer recorded in the database. You can still see them and use them in templates.

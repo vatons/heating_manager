@@ -20,6 +20,7 @@ from .const import (
     CONF_MONITORING_ONLY,
     CONF_ROOMS,
     CONF_SCHEDULE,
+    CONF_SENSORS,
     CONF_TEMPERATURE_OFFSET,
     DEFAULT_BOOST_TEMP_INCREASE,
     DEFAULT_HEATING_DEMAND_MODE,
@@ -39,7 +40,7 @@ from .heating_analytics import HeatingAnalytics
 from .heating_logic import HeatingLogic
 from .schedule_manager import ScheduleManager
 from .stored_state import as_dict, as_number, clean_override, clean_rooms
-from .temperature_manager import TemperatureManager, state_last_reported
+from .temperature_manager import TRV_SILENT_TIME_NO_SENSORS, TemperatureManager, state_last_reported
 from .trv_controller import TRVController
 from .trv_manager import TRVManager
 from .units import sensor_celsius, to_celsius
@@ -81,8 +82,11 @@ SENSORS_APART = 4.0
 TRV_COLDER = 5.0                # TRVs normally read warmer than the room, not colder
 DISAGREEMENT_GRACE = timedelta(hours=2)
 DISAGREEMENT_ISSUE = "readings_disagree"
-# A TRV in a room without sensors that hasn't reported for this long gets a notice
-TRV_SILENT = timedelta(hours=24)
+# TRVs' readings count against a working sensor's (for frost), and no TRV offsets are learned
+# from it, once it hasn't moved for this long: it may be stuck
+SENSOR_QUIET_TIME = timedelta(hours=3)
+# If a sensor turns out to be stuck, what was learned up to this long after it moved is kept
+SENSOR_TRUSTED_TIME = timedelta(minutes=30)
 # A held room's TRVs are set to its target, but at most this (°C): enough to be safe, if
 # other rooms make the boiler run, without heating for a sensor that may be wrong
 HELD_SETBACK_TEMP = 16.0
@@ -240,11 +244,14 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         self.watchdog_faults: dict[tuple[str, str], dict[str, Any]] = {}
         # (zone_id, room_id) -> when a doubted sensor turned out to work
         self._sensor_proven: dict[tuple[str, str], datetime] = {}
-        # The same for TRV readings that heating relies on (see _usable_trv_reading):
-        # what they've held, those found stuck and where, and when one turned out to work
-        self._trv_reading_held: dict[tuple[str, str], dict[str, Any]] = {}
-        self._trv_stuck: dict[tuple[str, str], float] = {}
-        self._trv_proven: dict[tuple[str, str], datetime] = {}
+        # The same for each TRV's reading, (zone_id, room_id, trv_id), while heating relies on
+        # it: what it's held, those found stuck and where, and when one turned out to work
+        self._trv_reading_held: dict[tuple[str, ...], dict[str, Any]] = {}
+        self._trv_stuck: dict[tuple[str, ...], float] = {}
+        self._trv_proven: dict[tuple[str, ...], datetime] = {}
+        # (zone_id, room_id) -> what the room's sensors read when they last moved, when that
+        # was, and the TRV offsets learned until then (see _sensor_quiet)
+        self._sensor_moved: dict[tuple[str, str], dict[str, Any]] = {}
         # What failed unexpectedly, and since when: (zone_id,), (zone_id, room_id) or ("extra", what)
         self._failures: dict[tuple[str, ...], datetime] = {}
         # An override ended in this update, so the state is saved at once
@@ -424,6 +431,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             "temperature": None,
             "control_temperature": None,
             "trv_temperature": None,
+            "trv_readings": {},
             "relies_on_trv": False,
             "target_temperature": None,
             "boost": None,
@@ -454,6 +462,9 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         if timedelta(0) <= dt_util.utcnow() - self._failures[(zone_id,)] < FAILED_ZONE_HOLD:
             for key in ("heating_demand", "heating_demand_requested"):
                 zone_data[key] = bool(previous.get(key)) and not zone_data["monitoring_only"]
+        elif not zone_data["monitoring_only"]:
+            for key in ("failsafe", "heating_demand", "heating_demand_requested"):
+                zone_data[key] = self._failsafe(zone_id, zone_data["rooms"])
         return zone_data
 
     async def _update_zone(self, zone_id: str, zone_config: dict, zones: dict, current_time: datetime) -> dict:
@@ -571,29 +582,35 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
 
         # What the room's TRVs say: as they read, and less how much warmer than the room
         # they've been (learned while its sensors worked). None if that reading is stuck too.
-        trv_reading = self.temperature_manager.trv_temperature(room_config)
-        trv_usable = self._usable_trv_reading(key, trv_reading)
-        trv_estimate = None if trv_usable is None else self.temperature_manager.trv_temperature(
-            room_config, zone_id, room_id
-        )
+        trv_readings = self.temperature_manager.trv_readings(room_config)
+        usable = {
+            trv_id: value for trv_id, value in trv_readings.items()
+            if self._trv_reading_works((*key, trv_id), value)
+        }
+        estimates = [
+            value - self.temperature_manager.trv_correction(zone_id, room_id, trv_id, room_config)
+            for trv_id, value in usable.items()
+        ]
+        trv_estimate = sum(estimates) / len(estimates) if estimates else None
+        sensor_quiet = self._sensor_quiet(key, room_temp if source == "local_sensors" else None)
 
-        # The watchdog found the room's own reading faulty: heat it by its TRVs' instead.
-        # A stuck sensor has spoiled the learned offset as well, so that isn't used then.
-        control_temp = room_temp
-        if watchdog:
-            control_temp = trv_usable if watchdog == "sensor_stuck" else trv_estimate
+        # The watchdog found the room's own reading faulty: heat it by its TRVs' instead
+        control_temp = trv_estimate if watchdog else room_temp
         # Nothing left to go by: no call for heat (except against frost), TRVs at a setback
         held = bool(watchdog) and control_temp is None
 
-        # Frost: whatever the sensors say, the coldest reading counts. A dead sensor can go
-        # on reporting its last temperature, and an average can hide a freezing room.
-        if watchdog == "sensor_stuck" and trv_usable is not None:
-            coldest = trv_usable
+        # Frost: the coldest reading counts, of each TRV too. A dead sensor can go on reporting
+        # its last temperature, and an average can hide a freezing TRV. But a sensor that moves
+        # works, so then a TRV that reads far too low mustn't heat its room without end.
+        if watchdog == "sensor_stuck" and estimates:
+            readings = estimates
+        elif source in ("local_sensors", "restored"):
+            readings = [room_temp, *(usable.values() if sensor_quiet or watchdog else ())]
         else:
-            readings = [room_temp, trv_usable if source in ("local_sensors", "restored") else trv_estimate]
-            coldest = min((t for t in readings if t is not None), default=None)
+            readings = [room_temp, *estimates]
+        coldest = min((t for t in readings if t is not None), default=None)
         # By the TRVs alone, so if their reading doesn't move either, it's no use
-        relies_on_trv = (bool(watchdog) and control_temp is not None)
+        relies_on_trv = bool(watchdog) and control_temp is not None
 
         if room_off or held:
             # Only kept from freezing
@@ -628,11 +645,13 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 room_temp=coldest if frost_protection else control_temp,
                 needs_heating=needs_heating,
                 # Only learn TRV offsets against the room's own sensors
-                learn_offset=source == "local_sensors" and not watchdog and (not frost_protection or coldest == room_temp),
-                # The TRVs' own reading is the room's temperature here
-                use_offset=not (
-                    trv_usable is not None
-                    and (watchdog == "sensor_stuck" or (frost_protection and coldest == trv_usable))
+                learn_offset=(
+                    source == "local_sensors" and not watchdog and not sensor_quiet
+                    and (not frost_protection or coldest == room_temp)
+                ),
+                # Not where a TRV's own reading is the room's temperature
+                use_offset=bool(room_config.get(CONF_SENSORS)) and not (
+                    frost_protection and coldest != room_temp and coldest in usable.values()
                 ),
             )
 
@@ -642,7 +661,8 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             "temperature": room_temp,
             # What heating goes by: the temperature, or the TRVs' if the watchdog doubts it
             "control_temperature": control_temp,
-            "trv_temperature": trv_reading,
+            "trv_temperature": sum(trv_readings.values()) / len(trv_readings) if trv_readings else None,
+            "trv_readings": trv_readings,
             "relies_on_trv": relies_on_trv,
             "target_temperature": target_temp,
             "boost": boost_info,
@@ -662,16 +682,31 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             "manual_room_override": self._override_info(self.manual_room_temp.get(zone_id, {}).get(room_id)),
         }, command
 
-    def _usable_trv_reading(self, key: tuple[str, str], reading: float | None) -> float | None:
-        """The TRVs' reading, unless it was found stuck and hasn't moved since."""
+    def _trv_reading_works(self, key: tuple[str, ...], reading: float) -> bool:
+        """Whether to use a TRV's reading: not if it was found stuck and hasn't moved since."""
         stuck_at = self._trv_stuck.get(key)
-        if stuck_at is None or reading is None:
-            return reading
+        if stuck_at is None:
+            return True
         if abs(reading - stuck_at) < SENSOR_MOVED - 1e-9:
-            return None
+            return False
         del self._trv_stuck[key]
         self._trv_proven[key] = dt_util.utcnow()
-        return reading
+        return True
+
+    def _sensor_quiet(self, key: tuple[str, str], room_temp: float | None) -> bool:
+        """Whether the room's own sensors have read the same for SENSOR_QUIET_TIME (or since
+        a restart). room_temp None: they have no reading now, so nothing is learned about them."""
+        now = dt_util.utcnow()
+        moved = self._sensor_moved.get(key)
+        if room_temp is not None and (
+            moved is None or moved["since"] > now or abs(room_temp - moved["value"]) >= SENSOR_MOVED - 1e-9
+        ):
+            moved = self._sensor_moved[key] = {
+                "value": room_temp, "since": now, "offsets": self.trv_controller.offsets(*key),
+            }
+        elif room_temp is not None and now - moved["since"] < SENSOR_TRUSTED_TIME:
+            moved["offsets"] = self.trv_controller.offsets(*key)
+        return moved is None or now - moved["since"] >= SENSOR_QUIET_TIME
 
     def _failsafe(self, zone_id: str, rooms: dict[str, dict]) -> bool:
         """Whether to run the boiler although nothing in the zone has a temperature (sensors
@@ -680,7 +715,10 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
         now = dt_util.utcnow()
         heated = [room for room in rooms.values() if room["trvs"]]
         if not heated or any(
-            room["control_temperature"] is not None or room["frost_protection"] for room in heated
+            # A last known temperature, however old, says nothing about now
+            room["trv_readings"] or room["frost_protection"]
+            or (room["control_temperature"] is not None and room["temperature_source"] != "last_known")
+            for room in heated
         ):
             self._blind_since.pop(zone_id, None)
             return False
@@ -691,8 +729,9 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             self.outdoor_temperature is not None and self.outdoor_temperature >= FAILSAFE_MAX_OUTDOOR
         ):
             return False
-        blind = now - since - SENSOR_PROBLEM_GRACE
-        return blind >= timedelta(0) and blind % timedelta(hours=1) < timedelta(minutes=self.failsafe_minutes)
+        # By the clock, so all zones run together: a boiler they share would otherwise run
+        # for each in turn
+        return now - since >= SENSOR_PROBLEM_GRACE and now.minute < self.failsafe_minutes
 
     @callback
     def _expire_overrides(self, zone_id: str, zone_config: dict, current_time: datetime) -> bool:
@@ -925,7 +964,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
 
     @staticmethod
     def _time_reading(
-        readings: dict, key: tuple[str, str], value: float | None, now: datetime, heated: bool, calling: bool
+        readings: dict, key: tuple[str, ...], value: float | None, now: datetime, heated: bool, calling: bool
     ) -> dict[str, Any] | None:
         """Keep count of how long a reading hasn't changed while its room was heated, and
         while its zone was calling. value None: it isn't wanted now, so forget it."""
@@ -967,12 +1006,12 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             self._time_reading(
                 self._room_reading_held, key, room_data["temperature"] if wanted else None, now, heated, calling
             )
-            self._time_reading(
-                self._trv_reading_held, key, room_data["trv_temperature"] if wanted else None, now, heated, calling
-            )
+            for trv_id in room_data["trvs"]:
+                reading = room_data["trv_readings"].get(trv_id) if wanted else None
+                self._time_reading(self._trv_reading_held, (*key, trv_id), reading, now, heated, calling)
             if room_data["relies_on_trv"]:
                 # Nothing else would end this room's heating
-                self._check_trv_reading(key, now)
+                self._check_trv_readings(key, room_data["trvs"], now)
 
         if not zone_data["heating_demand"]:
             self._zone_heating_start.pop(zone_id, None)
@@ -1010,30 +1049,36 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 "reason": reason, "value": room_data["temperature"], "source": source,
             }
             room_data["watchdog"] = reason
-            if reason == "sensor_stuck" and source == "trv" and room_data["trv_temperature"] is not None:
+            if reason == "sensor_stuck" and source == "trv":
                 # The stuck reading is the TRVs' own
-                self._trv_stuck[key] = room_data["trv_temperature"]
+                self._trv_stuck.update(
+                    {(*key, trv_id): value for trv_id, value in room_data["trv_readings"].items()}
+                )
             else:
-                self._check_trv_reading(key, now)
+                self._check_trv_readings(key, room_data["trvs"], now)
+                if moved := self._sensor_moved.get(key):
+                    self.trv_controller.restore_offsets(zone_id, room_id, moved["offsets"])
         if any(key[0] == zone_id for key in self.watchdog_faults):
             # Look again after another full period if the zone keeps calling
             self._zone_heating_start[zone_id] = now
 
-    def _check_trv_reading(self, key: tuple[str, str], now: datetime) -> None:
-        """Stop using a room's TRV temperature if it hasn't changed in hours of heating."""
-        held = self._trv_reading_held.get(key)
-        if (
-            held is None
-            or (held["heated"] < STUCK_SENSOR_TIME and held["calling"] < STUCK_SENSOR_CALLING_TIME)
-            or self._is_recent(self._trv_proven.get(key), now)
-        ):
-            return
-        _LOGGER.error(
-            "Zone %s / room %s: its TRVs' temperature hasn't changed in %d hours of heating; not using it "
-            "until it does", *key, STUCK_SENSOR_TIME.total_seconds() // 3600,
-        )
-        self._trv_stuck[key] = held["value"]
-        del self._trv_reading_held[key]
+    def _check_trv_readings(self, room: tuple[str, str], trv_ids: list[str], now: datetime) -> None:
+        """Stop using those of a room's TRV temperatures that haven't changed in hours of heating."""
+        for trv_id in trv_ids:
+            key = (*room, trv_id)
+            held = self._trv_reading_held.get(key)
+            if (
+                held is None
+                or (held["heated"] < STUCK_SENSOR_TIME and held["calling"] < STUCK_SENSOR_CALLING_TIME)
+                or self._is_recent(self._trv_proven.get(key), now)
+            ):
+                continue
+            _LOGGER.error(
+                "Zone %s / room %s: the temperature of %s hasn't changed in %d hours of heating; not "
+                "using it until it does", *key, STUCK_SENSOR_TIME.total_seconds() // 3600,
+            )
+            self._trv_stuck[key] = held["value"]
+            del self._trv_reading_held[key]
 
     async def _send_trv_setpoints(self, zone_id: str, zone_data: dict, trv_commands: list[dict]) -> None:
         """Send the zone's TRV setpoints, then read back what each TRV shows.
@@ -1216,18 +1261,18 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                     elif trv_id in self.trv_controller.undelivered:
                         reason = "not taking commands"
                     elif trv_id in self.trv_controller.held:
-                        # Not being told anything now, so no news of whether it would do it
-                        if known is None:
+                        # Not being told anything now, so no news of whether it would do
+                        # it. One that was reported stays so if it's still plain to see
+                        if known is None or (reason := self.trv_controller.not_following(trv_id)) is None:
                             continue
-                        reason = known[1]
                     elif (reason := self.trv_controller.not_following(trv_id)) is not None:
                         pass
-                    elif (zone_id, room_id) in self._trv_stuck:
+                    elif (zone_id, room_id, trv_id) in self._trv_stuck:
                         reason = "its temperature reading is stuck"
                     elif (
                         state is not None and not room_data["sensors"]
                         and state.attributes.get("current_temperature") is not None
-                        and now - state_last_reported(state) >= TRV_SILENT
+                        and now - state_last_reported(state) >= TRV_SILENT_TIME_NO_SENSORS
                     ):
                         reason = "hasn't reported for a day, and its room has no other sensor"
                     else:
@@ -1290,7 +1335,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                     what = f"its sensors read {min(values):.1f} and {max(values):.1f} °C"
                 elif (
                     values and trv is not None and temp - trv >= TRV_COLDER
-                    and (zone_id, room_id) not in self._trv_stuck
+                    and not any((zone_id, room_id, trv_id) in self._trv_stuck for trv_id in room_data["trvs"])
                 ):
                     what = f"its sensor reads {temp:.1f} °C but its TRVs {trv:.1f} °C"
                 else:
@@ -1718,6 +1763,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             self._restore("rooms switched off and away mode", restore_settings)
             self._restore("manual temperatures", restore_overrides)
             self._restore("boost durations", restore_boost_durations)
+            self._restore("doubted sensors", lambda: self._restore_doubts(as_dict(data.get("doubts"))))
             self._restore(
                 "sensor readings", lambda: self.temperature_manager.restore_values(data.get("last_sensor_values"))
             )
@@ -1750,6 +1796,36 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 _LOGGER.exception("Could not read the saved analytics log; starting without it")
             else:
                 self._restore("analytics log", lambda: self.heating_analytics.restore_log(log, keep=keep))
+
+    def _restore_doubts(self, stored: dict) -> None:
+        """Carry on doubting the sensors and TRVs that were stuck before the restart."""
+        def entries(name: str, length: int) -> list:
+            return [
+                (tuple(entry[:-1]), entry[-1])
+                for entry in (stored.get(name) if isinstance(stored.get(name), list) else [])
+                if isinstance(entry, list) and len(entry) == length
+                and all(isinstance(part, str) for part in entry[:-1])
+                and entry[1] in as_dict(as_dict(self.config.get("zones", {}).get(entry[0])).get(CONF_ROOMS))
+            ]
+
+        for key, fault in entries("sensors", 3):
+            fault = as_dict(fault)
+            value = as_number(fault.get("value"))
+            if fault.get("reason") == "sensors_stale" or (fault.get("reason") == "sensor_stuck" and value is not None):
+                self.watchdog_faults[key] = {
+                    "reason": fault["reason"], "value": value, "source": str(fault.get("source")),
+                }
+        for key, value in entries("trvs", 4):
+            if as_number(value) is not None:
+                self._trv_stuck[key] = value
+        for key, moved in entries("moved", 3):
+            moved = as_dict(moved)
+            since = dt_util.parse_datetime(moved["since"]) if isinstance(moved.get("since"), str) else None
+            if as_number(moved.get("value")) is not None and since is not None and since.tzinfo is not None:
+                self._sensor_moved[key] = {"value": moved["value"], "since": since, "offsets": {
+                    trv_id: offset for trv_id, offset in as_dict(moved.get("offsets")).items()
+                    if as_number(offset) is not None
+                }}
 
     def _drop_deleted_rooms(self, data: dict, key: str) -> None:
         zones = self.config.get("zones", {})
@@ -1801,6 +1877,14 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
             "boost_durations": self.boost_durations,
             "room_heating_state": self.heating_logic.get_state_for_storage(),
             "trv_offset_history": self.trv_controller.get_offset_history_for_storage(),
+            # What the watchdog has found out: a restart mustn't mean finding out again
+            "doubts": {
+                "sensors": [[*key, fault] for key, fault in self.watchdog_faults.items()],
+                "trvs": [[*key, value] for key, value in self._trv_stuck.items()],
+                "moved": [
+                    [*key, {**moved, "since": moved["since"].isoformat()}] for key, moved in self._sensor_moved.items()
+                ],
+            },
         }
 
         # Add analytics history if enabled

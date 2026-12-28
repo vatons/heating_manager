@@ -9,6 +9,8 @@ from collections.abc import Callable
 import math
 from typing import Any
 
+from .const import MAX_VALID_TEMP, MIN_TARGET_TEMP
+
 
 def as_dict(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
@@ -33,6 +35,9 @@ def clean_rooms(stored: Any, clean: Callable[[Any], Any]) -> dict[str, dict[str,
 
 def clean_override(value: Any) -> dict | None:
     """A manual temperature or a skip."""
-    if not isinstance(value, dict) or as_number(value.get("temperature")) is None:
+    if not isinstance(value, dict):
+        return None
+    temperature = as_number(value.get("temperature"))
+    if temperature is None or not MIN_TARGET_TEMP - 1 <= temperature <= MAX_VALID_TEMP:
         return None
     return value

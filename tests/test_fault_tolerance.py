@@ -704,6 +704,8 @@ async def test_sensor_stuck_on_a_freezing_reading_doesnt_heat_a_warm_room(hass, 
     """Once it's known to be stuck, the room's TRV is believed instead."""
     trvs["climate.a_trv"].set_internal_temperature(20.0)
     coordinator = make_coordinator(config())
+    trvs["climate.a_trv"].set_internal_temperature(2.0)
+    await run(hass, coordinator, freezer, 35, 2.0)                  # it was that cold once
     for minute in range(250):
         trvs["climate.a_trv"].set_internal_temperature(20.0 + minute % 60 / 100)
         await run(hass, coordinator, freezer, 1, 2.0)

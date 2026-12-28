@@ -78,7 +78,7 @@
               "fallback_mode": "Used when none of a room's sensors has reported within the sensor timeout.",
               "sensor_timeout": "A sensor that hasn't reported for this long isn't used. Raise it if your sensors report less often. Home Assistant doesn't show that an MQTT sensor repeated the same reading, so pair those with their last seen entity, or keep this at 2 hours or more.",
               "outdoor_temperature": "Optional. A temperature sensor or weather entity for the outside temperature, shared by all rooms. Lets analytics learn how quickly each room loses heat to the outside, so cooling estimates follow the weather.",
-              "failsafe_minutes": "If every sensor and TRV in a zone goes offline, call for heat this many minutes of each hour (15 is a good start), so the house can't freeze. Not when the outdoor temperature is known to be 12 °C or more. 0 = off: no temperature, no heat."
+              "failsafe_minutes": "If every sensor and TRV in a zone goes offline, call for heat this many minutes of each hour (15 is a good start), as a backstop against freezing. Not when the outdoor temperature is known to be 12 °C or more. 0 = off: no temperature, no heat."
             }
           },
           "boost": {

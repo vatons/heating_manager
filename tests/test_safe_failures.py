@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import voluptuous as vol
@@ -54,7 +54,7 @@ def text(hass, issue_id):
 @pytest.mark.parametrize("away", [False, True])
 @pytest.mark.parametrize("off", [False, True])
 async def test_a_sensor_stuck_warm_doesnt_let_a_room_freeze(hass, trvs, make_coordinator, freezer, away, off):
-    trvs[A].set_internal_temperature(2.0)
+    """Not at once: a sensor is only doubted once it hasn't moved for 3 hours."""
     coordinator = make_coordinator(config())
     coordinator._loaded_state = True
     coordinator.away_mode = away
@@ -62,7 +62,11 @@ async def test_a_sensor_stuck_warm_doesnt_let_a_room_freeze(hass, trvs, make_coo
         coordinator.rooms_off = {"z": ["a"]}
     # Hours at a warm reading have spoiled the learned offset too
     coordinator.trv_controller.offset_ema = {"z": {"a": {A: -18.0}}}
-    await minutes(hass, coordinator, freezer, 1, {"sensor.a": 20.0})
+    await minutes(hass, coordinator, freezer, 170, {"sensor.a": 20.0})
+    trvs[A].set_internal_temperature(2.0)
+    await minutes(hass, coordinator, freezer, 5, {"sensor.a": 20.0})
+    assert room(coordinator)["frost_protection"] is False
+    await minutes(hass, coordinator, freezer, 10, {"sensor.a": 20.0})
     assert room(coordinator)["frost_protection"] is True
     assert coordinator.global_heating_demand is True
     assert trvs[A].valve_open
@@ -72,8 +76,8 @@ async def test_a_trv_stuck_cold_doesnt_run_the_boiler_for_ever(hass, trvs, make_
     """E.g. one that reports 0 until it has measured. The room's sensor works."""
     trvs[A].set_internal_temperature(0.0)
     coordinator = make_coordinator(config())
-    assert 110 <= await minutes(hass, coordinator, freezer, 400, {"sensor.a": 20.5}) <= 130
-    assert "stuck" in text(hass, "trv_problems") or issue(hass, "trv_problems") is not None
+    assert 110 <= await minutes(hass, coordinator, freezer, 600, {"sensor.a": 20.5}) <= 130
+    assert "stuck" in text(hass, "trv_problems")
     # Its reading moves: it's believed again
     trvs[A].set_internal_temperature(1.0)
     await minutes(hass, coordinator, freezer, 1, {"sensor.a": 20.5})
@@ -147,6 +151,8 @@ async def test_a_stuck_sensor_dropping_out_isnt_trusted(hass, trvs, make_coordin
 
     def moving(minute):
         trvs[A].set_internal_temperature(21.0 + minute % 10 / 10)
+    trvs[A].set_internal_temperature(15.0)
+    await minutes(hass, coordinator, freezer, 35, {"sensor.a": 15.0})              # it still works
     await minutes(hass, coordinator, freezer, 260, {"sensor.a": 15.0}, moving)
     assert room(coordinator)["watchdog"] == "sensor_stuck"
     hass.states.async_set("sensor.a", "unavailable")
@@ -566,14 +572,152 @@ async def test_heating_carries_on_when_the_state_cant_be_saved(hass, trvs, make_
 async def test_a_spoiled_offset_doesnt_shut_the_valve_of_a_room_heated_by_its_trv(
     hass, trvs, make_coordinator, freezer
 ):
-    """Stuck at 21, the sensor taught that the TRV reads 10 °C cold; the TRV itself is right."""
+    """The offsets learned until the sensor stuck are used, not those learned from it since."""
     coordinator = make_coordinator(config())
-    coordinator.trv_controller.offset_ema = {"z": {"a": {A: -5.0}}}
-    coordinator.watchdog_faults[("z", "a")] = {"reason": "sensor_stuck", "value": 15.0, "source": "local_sensors"}
-    trvs[A].set_internal_temperature(19.0)
-    await minutes(hass, coordinator, freezer, 1, {"sensor.a": 15.0})
+    trvs[A].set_internal_temperature(21.0)
+    await minutes(hass, coordinator, freezer, 5, {"sensor.a": 19.0})                 # reads 2 °C warm
+    for step in range(260):
+        trvs[A].set_internal_temperature(21.0 - step / 60)
+        await minutes(hass, coordinator, freezer, 1, {"sensor.a": 19.0})
+        if step == 190:
+            learned = coordinator.trv_controller.offset_ema["z"]["a"][A]
+        if step == 220:                     # nothing more is learned from a sensor this quiet
+            assert coordinator.trv_controller.offset_ema["z"]["a"][A] == learned
+    assert room(coordinator)["watchdog"] == "sensor_stuck"
+    assert learned < 0
+    assert coordinator.trv_controller.offset_ema["z"]["a"][A] == pytest.approx(2.0, abs=0.4)
+    trvs[A].set_internal_temperature(21.0)
+    await minutes(hass, coordinator, freezer, 1, {"sensor.a": 19.0})
+    assert room(coordinator)["control_temperature"] == pytest.approx(19.0, abs=0.4)
     assert room(coordinator)["needs_heating"] is True
-    assert trvs[A].target_temperature >= 20.0
+    assert trvs[A].target_temperature > 21.5
+
+
+@pytest.mark.parametrize("off", [False, True])
+async def test_a_trv_that_reads_far_too_low_doesnt_overheat_its_room(hass, trvs, make_coordinator, freezer, off):
+    """Its reading wobbles, so it isn't stuck; but the room's sensor moves, so it's believed."""
+    coordinator = make_coordinator(config())
+    coordinator._loaded_state = True
+    if off:
+        coordinator.rooms_off = {"z": ["a"]}
+
+    def wobble(minute):
+        trvs[A].set_internal_temperature(3.0 + minute % 3 / 10)
+    demand = 0
+    for hour in range(24):
+        demand += await minutes(hass, coordinator, freezer, 60, {"sensor.a": 21.0 + hour % 2 / 5}, wobble)
+    assert demand == 0
+    # A steady sensor is doubted after 3 hours, but the heat makes it move
+    await minutes(hass, coordinator, freezer, 200, {"sensor.a": 21.0}, wobble)
+    assert coordinator.global_heating_demand is True
+    await minutes(hass, coordinator, freezer, 2, {"sensor.a": 21.2}, wobble)
+    assert coordinator.global_heating_demand is False
+    assert "TRVs" in text(hass, "readings_disagree")
+
+
+async def test_the_coldest_of_a_rooms_trvs_counts_for_frost(hass, trvs, make_coordinator, freezer):
+    cfg = config()
+    cfg["zones"]["z"]["rooms"]["a"]["trvs"] = [A, "climate.b_trv"]
+    trvs[A].set_internal_temperature(20.0)
+    trvs["climate.b_trv"].set_internal_temperature(4.0)
+    coordinator = make_coordinator(cfg)
+    await minutes(hass, coordinator, freezer, 185, {"sensor.a": 20.5})
+    assert room(coordinator)["frost_protection"] is True
+
+
+async def test_no_old_offset_in_a_room_without_sensors(hass, trvs, make_coordinator, freezer):
+    """Learned before its sensor was removed."""
+    cfg = config()
+    cfg["zones"]["z"]["rooms"]["a"]["sensors"] = []
+    coordinator = make_coordinator(cfg)
+    coordinator.trv_controller.offset_ema = {"z": {"a": {A: 3.0}}}
+    trvs[A].set_internal_temperature(20.5)
+    await minutes(hass, coordinator, freezer, 1)
+    assert room(coordinator)["temperature"] == 20.5
+    trvs[A].set_internal_temperature(19.0)
+    await minutes(hass, coordinator, freezer, 1)
+    with_offset = trvs[A].target_temperature
+    coordinator.trv_controller.offset_ema = {}
+    await minutes(hass, coordinator, freezer, 1)
+    assert trvs[A].target_temperature == with_offset
+
+
+@pytest.mark.parametrize("fallback", ["zone_average", "trv", "last_known"])
+async def test_failsafe_when_devices_keep_their_last_state(hass, trvs, make_coordinator, freezer, fallback):
+    """A dead Zigbee network without availability: nothing's unavailable, nothing reports."""
+    coordinator = make_coordinator(config(), failsafe_minutes=15, fallback_mode=fallback)
+    trvs[A].set_internal_temperature(21.0)
+    await minutes(hass, coordinator, freezer, 5, {"sensor.a": 21.0})
+    with patch.object(FakeTRV, "async_set_temperature", AsyncMock()):       # it doesn't answer
+        assert await minutes(hass, coordinator, freezer, 300) == 0
+        await minutes(hass, coordinator, freezer, 90)
+        assert 28 <= await minutes(hass, coordinator, freezer, 120) <= 32
+
+
+async def test_failsafes_of_several_zones_run_together(hass, trvs, make_coordinator, freezer):
+    coordinator = make_coordinator(two_zones(), failsafe_minutes=15)
+    trvs[A].set_available(False)
+    await minutes(hass, coordinator, freezer, 25, {"sensor.b": 21.0})
+    trvs["climate.b_trv"].set_available(False)
+    hass.states.async_set("sensor.b", "unavailable")
+    await minutes(hass, coordinator, freezer, 60)
+    assert await minutes(hass, coordinator, freezer, 120) == 30
+
+
+async def test_failsafe_for_a_zone_that_keeps_failing(hass, trvs, make_coordinator, monkeypatch, freezer):
+    coordinator = make_coordinator(config(), failsafe_minutes=15)
+    monkeypatch.setattr(coordinator, "_update_zone", AsyncMock(side_effect=RuntimeError("boom")))
+    await minutes(hass, coordinator, freezer, 90)
+    assert await minutes(hass, coordinator, freezer, 60) == 15
+
+
+async def test_a_repaired_trvs_notice_goes_while_its_held_back(hass, trvs, make_coordinator, freezer):
+    coordinator = make_coordinator(config("ab", mode="zone_average"))
+    sensors = {"sensor.a": 18.0, "sensor.b": 23.5}
+    trvs[A].set_available(False)
+    await minutes(hass, coordinator, freezer, 35, sensors)
+    assert A in text(hass, "trv_problems")
+    trvs[A].set_available(True)
+    await minutes(hass, coordinator, freezer, 2, sensors)
+    assert A in coordinator.trv_controller.held
+    assert issue(hass, "trv_problems") is None
+
+
+async def test_a_restart_doesnt_forget_a_stuck_sensor_and_trv(hass, trvs, make_coordinator, freezer):
+    before = make_coordinator(config())
+    await minutes(hass, before, freezer, 300, {"sensor.a": 15.0})
+    assert room(before)["held"] is True
+    await before.async_save_state()
+    after = make_coordinator(config())
+    assert await minutes(hass, after, freezer, 60, {"sensor.a": 15.0}) == 0
+    assert room(after)["watchdog"] == "sensor_stuck" and room(after)["held"] is True
+    assert await minutes(hass, after, freezer, 1, {"sensor.a": 15.2}) == 1
+
+
+@pytest.mark.parametrize("doubts", [
+    None, 5, {"sensors": 5}, {"sensors": [[]], "trvs": [["z", "a", 5, 5]], "moved": [["z", "a", None]]},
+    {"sensors": [["z", "a", {"reason": "x"}], ["z", "a", {"reason": "sensor_stuck", "value": "x"}]],
+     "trvs": [["z", "a", A, "x"], [None, None, None, 1]],
+     "moved": [["z", "a", {"value": 18, "since": "x"}], ["gone", "x", {}]]},
+])
+async def test_damaged_doubts_dont_stop_heating(hass, trvs, make_coordinator, hass_storage, doubts):
+    hass_storage[STORAGE_KEY] = {"version": 2, "minor_version": 1, "key": STORAGE_KEY, "data": {
+        "version": 2, "doubts": doubts, "away_mode": False,
+    }}
+    set_temp(hass, "sensor.a", 18.0)
+    coordinator = make_coordinator(config())
+    await coordinator.async_refresh()
+    assert room(coordinator)["failed"] is False and coordinator.global_heating_demand is True
+    assert coordinator.watchdog_faults == {} and coordinator._trv_stuck == {}
+
+
+async def test_an_absurd_saved_target_isnt_used(hass, trvs, make_coordinator, hass_storage):
+    hass_storage[STORAGE_KEY] = {"version": 2, "minor_version": 1, "key": STORAGE_KEY, "data": {
+        "version": 2, "manual_room_temp": {"z": {"a": {"temperature": 1e308, "last_scheduled_temp": 20.0}}},
+    }}
+    coordinator = make_coordinator(config())
+    await coordinator.async_refresh()
+    assert room(coordinator)["target_temperature"] == 20.0
 
 
 @pytest.mark.parametrize(("sensor", "learned"), [(28.0, -5.0), (5.5, 10.0)])

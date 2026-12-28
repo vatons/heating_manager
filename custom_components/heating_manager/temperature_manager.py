@@ -33,6 +33,11 @@ STARTUP_GRACE = timedelta(minutes=10)
 MAX_RESTORED_AGE = timedelta(hours=24)
 
 
+# A TRV's temperature isn't used once it hasn't reported for this long. Longer if it's all
+# its room has: one that's steady may have nothing new to report
+TRV_SILENT_TIME = timedelta(hours=6)
+TRV_SILENT_TIME_NO_SENSORS = timedelta(hours=24)
+
 # A last seen time further in the future than this is wrong, so it isn't used
 MAX_CLOCK_SKEW = timedelta(minutes=5)
 
@@ -282,7 +287,7 @@ class TemperatureManager:
         Only for sensors with no state yet (still loading); a sensor that's
         loaded but stale is genuinely stale. Combined like live readings.
         """
-        if dt_util.utcnow() - self.started > STARTUP_GRACE:
+        if not timedelta(0) <= dt_util.utcnow() - self.started <= STARTUP_GRACE:
             return None
         values = []
         for sensor_config in sensors:
@@ -321,22 +326,37 @@ class TemperatureManager:
             except (KeyError, TypeError, ValueError):
                 continue
 
-    def trv_temperature(
-        self, room_config: dict, zone_id: str | None = None, room_id: str | None = None
-    ) -> float | None:
-        """Average internal temperature (°C) of the room's available TRVs. Given the room,
-        less how much warmer than it each TRV has been reading: an estimate of the room's."""
-        trv_temps = []
+    def trv_temperature(self, room_config: dict, zone_id: str, room_id: str) -> float | None:
+        """The room's temperature (°C) by its available TRVs: their average, less how much
+        warmer than the room each has been reading."""
+        temps = [
+            value - self.trv_correction(zone_id, room_id, trv_id, room_config)
+            for trv_id, value in self.trv_readings(room_config).items()
+        ]
+        return sum(temps) / len(temps) if temps else None
+
+    def trv_correction(self, zone_id: str, room_id: str, trv_id: str, room_config: dict) -> float:
+        """What to take off a TRV's reading. Nothing in a room without sensors: what was
+        learned while it had some is out of date, and it may have an offset of its own."""
+        return self.trv_offset(zone_id, room_id, trv_id) if room_config.get(CONF_SENSORS) else 0.0
+
+    def trv_readings(self, room_config: dict) -> dict[str, float]:
+        """trv_id -> internal temperature (°C), of the room's TRVs that have a plausible one.
+
+        Not one from a TRV that hasn't reported at all for hours: when a Zigbee network
+        stops, its devices may keep their last state instead of becoming unavailable.
+        """
+        readings = {}
+        silent = TRV_SILENT_TIME if room_config.get(CONF_SENSORS) else TRV_SILENT_TIME_NO_SENSORS
+        now = dt_util.utcnow()
         for trv_id in room_config.get(CONF_TRVS, []):
             state = self.hass.states.get(trv_id)
-            if state is None or state.state in ("unknown", "unavailable"):
+            if state is None or state.state in ("unknown", "unavailable") or now - state_last_reported(state) >= silent:
                 continue
             value = climate_attr_celsius(self.hass, state, "current_temperature")
             if value is not None and self._validator.is_in_valid_range(value):
-                if zone_id is not None and room_id is not None:
-                    value -= self.trv_offset(zone_id, room_id, trv_id)
-                trv_temps.append(value)
-        return sum(trv_temps) / len(trv_temps) if trv_temps else None
+                readings[trv_id] = value
+        return readings
 
     def _room_recovered(self, zone_id: str, room_id: str) -> None:
         self._recovered(

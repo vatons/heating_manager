@@ -105,7 +105,7 @@ New installations start with 5 minutes each, which allows at most 6 starts an ho
 
 **Watchdog.** A faulty sensor can keep a zone calling for heat forever: one that has stopped reporting (the room heats on a fallback temperature), or one stuck on the same reading. Once a zone has called for heat continuously for **Watchdog check after** (**Configure → Settings → Boiler protection**, 240 minutes by default, 0 = off), each room keeping it calling is checked. A room's sensor is doubted if it's stale, or if its reading hasn't changed at all during 2 hours of heating (6 hours of calling, if the zone's heat source says it's off). Until it works again (back on its own sensors, or a stuck reading moves):
 
-- **The room is heated to its normal target by its TRVs' own temperature.** For a stale sensor, what each TRV was learned to read above the room is taken off. For a stuck one it can't be, so the room may run a few degrees cool.
+- **The room is heated to its normal target by its TRVs' own temperature.** What each TRV was learned to read above the room, before the sensor failed, is taken off.
 - **If its TRVs report no temperature, or theirs is stuck too**, there's nothing to heat by. The room stops calling for heat (except against [frost](#frost-protection)) and its TRVs are set to 16 °C, or its target if lower: they regulate by themselves, so the room stays liveable while other rooms make the boiler run.
 
 The room's `watchdog` attribute shows `sensors_stale` or `sensor_stuck` meanwhile, and the reason is logged. Boosts and manual temperatures are left alone.
@@ -118,13 +118,15 @@ The zone entity shows `heating_demand_requested` (what the rooms want now) next 
 
 A room that falls 0.3 °C below the **frost protection temperature** (**Configure → Settings → Temperatures**, 7 °C by default) calls for heat until it's back up to it, whatever its zone's demand mode, so warm rooms can't hide a freezing one in `zone_average` mode. This covers every room with a TRV and a temperature: in away mode, switched off, or with a faulty sensor. It never heats a room above its own target, so a schedule may go lower.
 
-The coldest reading counts: the room's sensors or its TRVs' own, even if the sensors seem fine, because a dead sensor can go on reporting its last temperature. (If the TRVs' reading hasn't moved after 2 hours of that heating, it's ignored until it does.) TRVs often read a few degrees warm, so a room that has only them can get colder than the setting: set it with some margin, e.g. 10 °C.
+If the room's sensors have failed, or haven't moved for 3 hours, the coldest reading counts: theirs or that of any of its TRVs. A dead sensor can go on reporting its last temperature. A sensor that moves is believed over a TRV, so a TRV that reads far too low can't overheat the room; you get a [repair notice](troubleshooting.md#repair-notice-readings-that-disagree) instead. (A TRV reading that hasn't moved after 2 hours of this heating is ignored until it does.) TRVs often read a few degrees warm, so a room that has only them can get colder than the setting: set it with some margin, e.g. 10 °C.
 
 ## When everything is offline
 
-If every sensor and TRV in a zone goes offline (e.g. the Zigbee stick fails), Heating Manager knows no temperature and doesn't call for heat, so in winter the house keeps getting colder. A [repair notice](troubleshooting.md#repair-notice-rooms-without-a-working-temperature-sensor) appears after 10 minutes, but only if someone looks.
+If every sensor and TRV in a zone goes offline (e.g. the Zigbee stick fails), or stops reporting for 6 hours (24 for a TRV in a room without sensors), Heating Manager knows no temperature and doesn't call for heat, so in winter the house keeps getting colder. A [repair notice](troubleshooting.md#repair-notice-rooms-without-a-working-temperature-sensor) appears after 10 minutes, but only if someone looks.
 
-**Failsafe heating per hour** (**Configure → Settings → Sensors**, 0 = off by default) makes the zone call for heat for that many minutes of each hour instead, starting 10 minutes after the last temperature is lost. 15 minutes is a good start. Most TRVs go on regulating at their last setpoint without a connection, so heat still goes where it's needed; one with a flat battery may be stuck open or shut. It doesn't run if an outdoor temperature is set and it's 12 °C or warmer. The zone entity shows `failsafe: true` meanwhile.
+**Failsafe heating per hour** (**Configure → Settings → Sensors**, 0 = off by default) makes the zone call for heat for the first that many minutes of each hour instead, once it has had no temperature for 10 minutes. Zones run at the same time, so a shared boiler doesn't run for each in turn. 15 minutes is a good start. Most TRVs go on regulating at their last setpoint without a connection, so heat still goes where it's needed; one with a flat battery may be stuck open or shut. It doesn't run if an outdoor temperature is set and it's 12 °C or warmer. The zone entity shows `failsafe: true` meanwhile.
+
+The [minimum boiler on time](#boiler-protection) still applies, so the boiler may run longer than you set. In Zigbee2MQTT, turn on **Availability**, so that devices that stop answering show as unavailable: it's noticed hours sooner.
 
 It's a backstop for a dead radio, not for a stopped Home Assistant: have a hard-wired frost thermostat too.
 

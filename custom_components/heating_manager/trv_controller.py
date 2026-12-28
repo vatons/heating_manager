@@ -154,7 +154,7 @@ class TRVController:
             learn_offset: Update the learned offset from this reading. False when
                 room_temp is a fallback (zone average, TRV, stale value) rather
                 than the room's own sensors.
-            use_offset: False when room_temp is this TRV's own reading, as it is.
+            use_offset: False when room_temp is the TRVs' own reading, as it is.
 
         Returns:
             Optimal TRV setpoint temperature (°C)
@@ -307,6 +307,14 @@ class TRVController:
         Never negative (so not added): too cold a guess only heats a little too much.
         """
         return max(0.0, min(self._get_ema_offset(zone_id, room_id, trv_id), MAX_TRV_CORRECTION))
+
+    def offsets(self, zone_id: str, room_id: str) -> dict[str, float]:
+        """A copy of what the room's TRVs have been learned to read above the room."""
+        return dict(self.offset_ema.get(zone_id, {}).get(room_id, {}))
+
+    def restore_offsets(self, zone_id: str, room_id: str, offsets: dict[str, float]) -> None:
+        """Go back to offsets() of an earlier time: those since were learned from a faulty sensor."""
+        self.offset_ema.setdefault(zone_id, {}).setdefault(room_id, {}).update(offsets)
 
     def not_following(self, trv_id: str) -> str | None:
         """How a TRV differs from what it was told, or None. Its integration may accept every
