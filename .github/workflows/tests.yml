@@ -8,6 +8,15 @@ permissions:
   contents: read
 
 jobs:
+  pytest-oldest:
+    # The oldest supported Home Assistant, as pinned in requirements_test_oldest.txt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv venv --python 3.13 .venv && uv pip install --python .venv/bin/python -r requirements_test_oldest.txt
+      - run: .venv/bin/pytest
+
   pytest:
     # Home Assistant 2026.10, as pinned in requirements_test.txt (Python 3.14)
     runs-on: ubuntu-latest

@@ -5,6 +5,7 @@ import os
 
 import pytest
 
+from homeassistant.const import MAJOR_VERSION, MINOR_VERSION
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, InvalidData, section
@@ -20,7 +21,6 @@ from custom_components.heating_manager.entry_data import (
     entry_to_runtime,
     first_overlap,
     match_room_ids,
-    new_options,
     period_minutes,
     room_unique_id,
     unique_id_for,
@@ -28,7 +28,7 @@ from custom_components.heating_manager.entry_data import (
     zone_unique_id,
 )
 
-from .conftest import FakeTRV, entry_from_options, local_dt, set_temp
+from .conftest import device_subentries, new_options, FakeTRV, entry_from_options, local_dt, set_temp
 
 ROOM_OPTIONS = {
     "name": "Lounge",
@@ -302,7 +302,7 @@ async def test_add_zone_with_rooms(hass, entry):
     registered = ent_reg.async_get("climate.upstairs_study")
     assert registered.config_subentry_id == zone.subentry_id
     room_device = dev_reg.async_get(registered.device_id)
-    assert room_device.config_subentry_id == zone.subentry_id
+    assert device_subentries(room_device) == {zone.subentry_id}
     assert room_device.via_device_id == device(hass, entry, "zone_upstairs").id
     assert {"zone_upstairs", "room_study", "room_landing"} <= device_ids(hass, entry)
 
@@ -368,8 +368,9 @@ async def test_zone_validation_errors(hass, entry):
     assert result["errors"] == {"name": "name_in_use"}
     bad = zone_input("Upstairs")
     bad["weekday"]["periods"] = [{"start": "25:00:00", "end": "08:00:00", "temperature": 20}]
-    with pytest.raises(InvalidData):                                    # the time selector rejects it
-        await submit(hass, await start_zone(hass, entry), bad)
+    if (MAJOR_VERSION, MINOR_VERSION) > (2025, 7):      # 2025.7's time selector takes any text
+        with pytest.raises(InvalidData):
+            await submit(hass, await start_zone(hass, entry), bad)
     result = await submit(hass, result, zone_input("Upstairs"))
     assert result["type"] is FlowResultType.CREATE_ENTRY
 
@@ -951,7 +952,7 @@ async def test_migrate_31_room_subentries_into_zones(hass, env):
     assert registered.config_subentry_id == "zone_sub"
     assert registered.device_id == device.id
     moved = dev_reg.async_get(device.id)                               # same device, customisation kept
-    assert moved.config_subentry_id == "zone_sub"
+    assert device_subentries(moved) == {"zone_sub"}
     assert moved.name_by_user == "Front room"
     assert hass.states.get("climate.my_lounge").attributes["zone_id"] == "downstairs"
 

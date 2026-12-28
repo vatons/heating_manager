@@ -17,13 +17,12 @@ from custom_components.heating_manager.const import DOMAIN
 from custom_components.heating_manager.entry_data import (
     dedupe_trvs,
     entry_to_runtime,
-    new_options,
     stored_room,
     yaml_to_options,
     zone_subentry,
 )
 
-from .conftest import FakeTRV, entry_from_options, local_dt, set_temp
+from .conftest import FakeTRV, entry_from_options, local_dt, new_options, set_temp
 from .test_config_flow import edit_zone, form, menu, open_options
 
 

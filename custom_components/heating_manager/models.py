@@ -1,29 +1,6 @@
 """Data models for Heating Manager."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
-
-
-@dataclass
-class SensorReading:
-    """Individual sensor reading with validation status."""
-
-    entity_id: str
-    value: float | None
-    last_seen: datetime | None
-    last_seen_source: str | None  # "dedicated_sensor" or "state_last_updated"
-    status: str  # "active", "timeout", "invalid", "unavailable"
-    is_plausible: bool = True
-
-
-@dataclass
-class TemperatureReading:
-    """Represents a single temperature reading with metadata."""
-
-    value: float | None
-    timestamp: datetime
-    source: str  # "local_sensors", "zone_average", "unavailable"
-    sensors_status: list[SensorReading] = field(default_factory=list)
-    last_seen: datetime | None = None
 
 
 @dataclass

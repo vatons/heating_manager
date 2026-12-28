@@ -66,7 +66,20 @@ class TemperatureManager:
         # Readings saved before the last restart, for sensors that haven't loaded yet
         self.restored_values: dict[str, dict[str, Any]] = {}
         self.started = dt_util.utcnow()
+        # Problems already logged, so each is logged when it starts, not at every update
+        self._logged: set[tuple[str, ...]] = set()
         self._validator = TemperatureValidator(max_change_per_min=DEFAULT_MAX_TEMP_CHANGE_PER_MIN)
+
+    def _warn_once(self, key: tuple[str, ...], message: str, *args) -> None:
+        """Log a problem when it starts; _recovered logs when it ends."""
+        if key not in self._logged:
+            self._logged.add(key)
+            _LOGGER.warning(message, *args)
+
+    def _recovered(self, key: tuple[str, ...], message: str, *args) -> None:
+        if key in self._logged:
+            self._logged.discard(key)
+            _LOGGER.info(message, *args)
 
     async def get_room_temperature(
         self, zone_id: str, room_id: str, room_config: dict, all_zones: dict
@@ -92,7 +105,7 @@ class TemperatureManager:
         if not sensors:
             # No sensors configured: the room's own TRVs are the best guess, then the zone
             return await self._fallback_temperature(
-                zone_id, room_config, all_zones, metadata, prefer_trv=True
+                zone_id, room_id, room_config, all_zones, metadata, prefer_trv=True
             )
 
         valid_temps = []
@@ -140,13 +153,18 @@ class TemperatureManager:
                         else None
                     )
                     if not self._validator.validate(temp, previous_value, time_delta_seconds):
-                        _LOGGER.warning(
-                            "Sensor %s reading %.1f°C failed validation, skipping",
-                            temp_sensor_id, temp,
+                        self._warn_once(
+                            ("sensor", temp_sensor_id),
+                            "Sensor %s: ignoring its reading of %.1f°C (%s) until it's plausible",
+                            temp_sensor_id, temp, self._validator.problem,
                         )
                         sensor_info["status"] = "invalid"
                         sensors_status.append(sensor_info)
                         continue
+
+                    self._recovered(
+                        ("sensor", temp_sensor_id), "Sensor %s: readings are plausible again", temp_sensor_id
+                    )
 
                     # Determine last_seen timestamp
                     # Priority: 1) last_seen sensor entity, 2) state.last_reported
@@ -172,7 +190,8 @@ class TemperatureManager:
                                     last_updated,
                                 )
                             except (ValueError, TypeError) as err:
-                                _LOGGER.warning(
+                                self._warn_once(
+                                    ("last_seen", last_seen_sensor_id),
                                     "Failed to parse last_seen from %s: %s",
                                     last_seen_sensor_id,
                                     err,
@@ -202,7 +221,10 @@ class TemperatureManager:
                     else:
                         sensor_info["status"] = "timeout"
                 except (ValueError, TypeError):
-                    _LOGGER.warning("Invalid temperature from sensor %s", temp_sensor_id)
+                    self._warn_once(
+                        ("sensor", temp_sensor_id), "Invalid temperature from sensor %s: %s",
+                        temp_sensor_id, state.state,
+                    )
                     sensor_info["status"] = "invalid"
 
             sensors_status.append(sensor_info)
@@ -215,6 +237,7 @@ class TemperatureManager:
         # outlier (a sensor by a fridge, oven or window) can't skew the room; the
         # mean otherwise
         if valid_temps:
+            self._room_recovered(zone_id, room_id)
             metadata["source"] = "local_sensors"
             if len(valid_temps) >= 3:
                 return median(valid_temps), metadata
@@ -245,7 +268,7 @@ class TemperatureManager:
             metadata["source"] = "restored"
             return restored, metadata
 
-        return await self._fallback_temperature(zone_id, room_config, all_zones, metadata)
+        return await self._fallback_temperature(zone_id, room_id, room_config, all_zones, metadata)
 
     def _restored_temperature(self, sensors: list, current_time: datetime) -> float | None:
         """During STARTUP_GRACE, a room's readings from before the restart.
@@ -302,9 +325,15 @@ class TemperatureManager:
                 trv_temps.append(value)
         return sum(trv_temps) / len(trv_temps) if trv_temps else None
 
+    def _room_recovered(self, zone_id: str, room_id: str) -> None:
+        self._recovered(
+            ("room", zone_id, room_id), "Zone %s / room %s: has a temperature sensor again", zone_id, room_id
+        )
+
     async def _fallback_temperature(
         self,
         zone_id: str,
+        room_id: str,
         room_config: dict,
         all_zones: dict,
         metadata: dict,
@@ -348,6 +377,14 @@ class TemperatureManager:
                 return latest[1], metadata
 
         zone_temp = await self.get_zone_average_temperature(zone_id, all_zones)
+        if zone_temp is not None:
+            self._room_recovered(zone_id, room_id)
+        else:
+            self._warn_once(
+                ("room", zone_id, room_id),
+                "Zone %s / room %s: no temperature sensor in the zone has a fresh reading",
+                zone_id, room_id,
+            )
         if zone_temp is None and (trv_temp := self._trv_temperature(room_config)) is not None:
             metadata["source"] = "trv"
             return trv_temp, metadata
@@ -386,7 +423,11 @@ class TemperatureManager:
                 if state and state.state not in ("unknown", "unavailable"):
                     try:
                         temp = sensor_celsius(state)
-                        if current_time - state_last_reported(state) < SENSOR_TIMEOUT:
+                        if (
+                            current_time - state_last_reported(state) < SENSOR_TIMEOUT
+                            # Not a faulty sensor's -127 °C, which would call for heat
+                            and self._validator.is_in_valid_range(temp)
+                        ):
                             temps.append(temp)
                     except (ValueError, TypeError):
                         pass
@@ -394,10 +435,6 @@ class TemperatureManager:
         if temps:
             return sum(temps) / len(temps)
 
-        _LOGGER.warning(
-            "Zone %s: no sensors with fresh readings available for zone average fallback",
-            zone_id,
-        )
         return None
 
     def get_sensor_entity_ids(self, room_config: dict) -> list[str]:

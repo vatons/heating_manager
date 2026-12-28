@@ -2,15 +2,20 @@
 from pathlib import Path
 
 from PIL import Image
+import pytest
 
 from homeassistant.core import HomeAssistant
-from homeassistant.loader import async_get_integration
+from homeassistant.loader import Integration, async_get_integration
 
 from custom_components.heating_manager.const import DOMAIN
 
 BRAND = Path(__file__).resolve().parents[1] / "custom_components" / DOMAIN / "brand"
 
 
+@pytest.mark.skipif(
+    not hasattr(Integration, "has_branding"),
+    reason="this Home Assistant is too old to use an integration's own brand images",
+)
 async def test_home_assistant_finds_the_brand_images(hass: HomeAssistant):
     integration = await async_get_integration(hass, DOMAIN)
     assert integration.has_branding

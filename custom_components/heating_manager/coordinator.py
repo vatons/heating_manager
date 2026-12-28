@@ -225,6 +225,7 @@ class HeatingManagerCoordinator(DataUpdateCoordinator):
                 self._loaded_state = True
                 await self._load_state()
 
+            self.trv_controller.start_update()
             zones = self.config.get("zones", {})
             current_time = dt_util.now()
             self.outdoor_temperature = self._read_outdoor_temperature()
